@@ -46,6 +46,15 @@ path satisfies both current control-plane discovery and the required validation.
 Keep the existing Sandbox; do not guess pipes, extract credentials, bypass validation,
 or automate the host Sandbox window.
 
+For runtime 0.8.114, inspection of the shipped `SandboxCommon.Grpc.GrpcServer`
+shows the current control-plane endpoint includes both identity contexts:
+`wsandbox/<Guid(MD5(UTF-8(User SID)))>-<Guid(MD5(UTF-8(Owner SID)))>`.
+The owner must come from the token's Owner SID, not be assumed equal to User.
+The official client first activates a missing server, then performs a bounded
+connection wait. Run native `wsb list --raw` before non-credential IronRDP
+enumeration. Repairing that discovery expression does not change the separate
+visual security blocker above or authorize a NamedPipe RDP connection.
+
 ## Install with the Codex plugin Marketplace
 
 Register the repository Marketplace and install the plugin:
