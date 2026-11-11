@@ -201,7 +201,7 @@ def _raw_binary(command: Sequence[str], *, timeout: float = 30.0) -> subprocess.
     return result
 
 
-def cmd_doctor(args: argparse.Namespace) -> None:
+def _visual_dependency_version() -> tuple[int, int, int]:
     version_result = _raw_binary(["--version"])
     version = _parse_version(version_result.stdout or version_result.stderr)
     if version < MIN_VERSION:
@@ -209,20 +209,42 @@ def cmd_doctor(args: argparse.Namespace) -> None:
             "incompatible_dependency",
             f"ironrdp-agent {'.'.join(map(str, version))} is older than required {'.'.join(map(str, MIN_VERSION))}",
         )
-    help_text = _raw_binary(["--help-agent"]).stdout
-    required = ("daemon-start", "screenshot", "type-unicode", "sandbox start", "--sandbox-id")
-    missing = [token for token in required if token not in help_text]
-    if missing:
-        raise AdapterError("incompatible_dependency", f"ironrdp-agent help is missing: {', '.join(missing)}")
+    # Upstream 0.1.0 forces TLS/CredSSP off for Sandbox NamedPipe, even after
+    # property overrides. Do not reach config discovery or connect with that build.
+    if version == (0, 1, 0):
+        raise AdapterError(
+            "incompatible_dependency",
+            "ironrdp-agent 0.1.0 Sandbox NamedPipe forces TLS/CredSSP off; "
+            "visual control requires an audited upstream implementation that preserves TLS and hostname validation",
+        )
+    return version
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
     wsb, wsb_version, environments = _sandbox_bootstrap(require_share=True)
+    native = {
+        "wsb_binary": wsb,
+        "wsb_version": wsb_version,
+        "running_sandboxes": len(environments),
+        "command_capabilities": ["sandbox-lifecycle", "sandbox-share", "sandbox-exec"],
+        "visual_connection_verified": False,
+    }
+    try:
+        version = _visual_dependency_version()
+        help_text = _raw_binary(["--help-agent"]).stdout
+        required = ("daemon-start", "screenshot", "type-unicode", "sandbox start", "--sandbox-id")
+        missing = [token for token in required if token not in help_text]
+        if missing:
+            raise AdapterError("incompatible_dependency", f"ironrdp-agent help is missing: {', '.join(missing)}")
+    except AdapterError as error:
+        raise AdapterError(error.category, str(error), **native, visual_available=False) from error
     _emit(
         "doctor",
         ironrdp_version=".".join(map(str, version)),
         ironrdp_binary=_binary(),
-        wsb_binary=wsb,
-        wsb_version=wsb_version,
-        running_sandboxes=len(environments),
-        capabilities=["sandbox-lifecycle", "sandbox-share", "screenshot", "remote-input"],
+        **native,
+        visual_compatibility="unverified; requires stable connection and fresh screenshot",
+        capabilities=["sandbox-lifecycle", "sandbox-share", "sandbox-exec"],
     )
 
 
@@ -341,6 +363,7 @@ def _require_running_sandbox(environments: Sequence[object], sandbox_id: str) ->
 
 
 def cmd_sandbox_connect(args: argparse.Namespace) -> None:
+    _visual_dependency_version()
     _wsb, _version, environments = _sandbox_bootstrap()
     sandbox_id = _sandbox_id(args.id)
     _require_running_sandbox(environments, sandbox_id)

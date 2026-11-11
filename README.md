@@ -22,13 +22,29 @@ The native CLI returns exit codes but does not capture stdout/stderr.
 - Windows Sandbox enabled by the operator
 - Python 3.10 or newer
 - Node.js 22 or newer and a persistent Node REPL with image display
-- `ironrdp-agent` 0.1.0 or newer on `PATH`, in Cargo's user bin directory, or selected through `IRONRDP_AGENT_BIN`
+- An audited IronRDP Agent build compatible with the installed Sandbox control plane and this skill's TLS/hostname-validation requirements, on `PATH`, in Cargo's user bin directory, or selected through `IRONRDP_AGENT_BIN`
 
-Install IronRDP Agent from its official release, or with:
+### Visual dependency blocker
 
-```sh
-cargo install ironrdp-agent
-```
+IronRDP Agent 0.1.0 is not compatible with the visual security contract above.
+Its Sandbox NamedPipe implementation forces TLS and CredSSP off, including after
+property overrides. The adapter rejects that version for `doctor` and
+`sandbox-connect`; native `wsb` execution, listing and scoped sharing remain available.
+Do not install or rebuild 0.1.0 as a visual compatibility fix.
+
+The audited [upstream source](https://github.com/Devolutions/IronRDP/blob/d5e70f02b670dbe79ad7ef47203bfa82d32c16f4/crates/ironrdp-agent/src/sandbox.rs#L34-L45)
+still enforces that behavior. Its [discovery implementation](https://github.com/Devolutions/IronRDP/blob/d5e70f02b670dbe79ad7ef47203bfa82d32c16f4/crates/ironrdp-agent/src/sandbox_grpc.rs#L28-L44)
+uses the private WindowsSandboxServer SID-MD5 pipe contract. A failure to open that
+control-plane pipe is distinct from NamedPipe RDP's security configuration; neither
+proves credential disclosure. Local pipe access control does not establish the
+TLS/hostname validation required here.
+
+Microsoft's [documented CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli)
+offers native commands and a window-opening `connect`, not a documented headless
+framebuffer/input replacement. Visual use remains blocked until an audited upstream
+path satisfies both current control-plane discovery and the required validation.
+Keep the existing Sandbox; do not guess pipes, extract credentials, bypass validation,
+or automate the host Sandbox window.
 
 ## Install with the Codex plugin Marketplace
 
@@ -73,7 +89,10 @@ python scripts/sandbox_cua.py sandbox-list
 python scripts/sandbox_cua.py status
 ```
 
-`doctor` fails closed when the installed Windows Sandbox or IronRDP Agent lacks a required capability.
+`doctor` reports native command capabilities separately from visual dependency failures.
+A successful dependency check does not verify a visual connection: require the stable
+Connected wait, a fresh screenshot, a screenshot-grounded action, and a fresh result.
+Newer version numbers alone do not establish compatibility.
 
 ## Persistent visual control
 

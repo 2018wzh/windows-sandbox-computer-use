@@ -2,13 +2,13 @@
 
 ## Prerequisites
 
-Require the Store-delivered Windows Sandbox runtime with working `wsb --version`, `wsb list --raw`, and `wsb share` support. `ironrdp-agent` 0.1.0 or newer must be on `PATH`, discoverable from Cargo's user bin directory, or named by `IRONRDP_AGENT_BIN`.
+Require the Store-delivered Windows Sandbox runtime with working `wsb --version`, `wsb list --raw`, and `wsb share` support. Visual work additionally requires an audited IronRDP Agent build compatible with the current control plane and the skill's TLS/hostname-validation requirements. Agent 0.1.0 forces TLS/CredSSP off for Sandbox NamedPipe and is rejected for visual use. See the source repository README for pinned upstream evidence. Native exec, listing and scoped sharing remain independent of that visual dependency.
 
 One IronRDP daemon owns one Sandbox RDP session. A managed daemon is recorded under the user's platform state directory. The adapter accepts no remote host, RDP file, overlay, username, domain, password, or certificate-bypass option.
 
 ## Lifecycle
 
-1. Run `doctor`; stop on any `wsb`, SandboxCore, or IronRDP incompatibility.
+1. Run `doctor`; stop visual work on any SandboxCore or IronRDP incompatibility. Native command capabilities are reported separately. A dependency report is not visual proof, including for versions newer than 0.1.0.
 2. Run `sandbox-list` and select exactly one authorized Sandbox if one exists.
 3. Run `status`. Reuse a compatible daemon, or run `daemon-start` if none exists.
 4. Run `sandbox-start` only when a new Sandbox is requested, then run `sandbox-list` again to obtain its ID.

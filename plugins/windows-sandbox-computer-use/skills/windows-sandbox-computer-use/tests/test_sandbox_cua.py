@@ -29,6 +29,43 @@ def completed(stdout: str = "ok\n") -> subprocess.CompletedProcess[str]:
 
 
 class AdapterTests(unittest.TestCase):
+    def test_doctor_rejects_unsupported_visual_build_without_hiding_native_tools(self):
+        output = StringIO()
+        with (
+            patch.object(MODULE, "_sandbox_bootstrap", return_value=("wsb", "0.8.114.0", [])),
+            patch.object(MODULE, "_raw_binary", return_value=completed("ironrdp-agent 0.1.0\n")),
+            redirect_stderr(output),
+        ):
+            with self.assertRaises(SystemExit):
+                MODULE.main(["doctor"])
+        result = json.loads(output.getvalue())
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["visual_available"])
+        self.assertFalse(result["visual_connection_verified"])
+        self.assertIn("sandbox-exec", result["command_capabilities"])
+        self.assertIn("sandbox-share", result["command_capabilities"])
+
+    def test_unsupported_visual_build_cannot_submit_connection(self):
+        with (
+            patch.object(MODULE, "_raw_binary", return_value=completed("ironrdp-agent 0.1.0\n")),
+            patch.object(MODULE, "_run") as connect,
+            redirect_stderr(StringIO()),
+        ):
+            with self.assertRaises(SystemExit):
+                MODULE.main(["sandbox-connect", "--id", SANDBOX_ID])
+        connect.assert_not_called()
+
+    def test_native_list_does_not_require_visual_dependency(self):
+        output = StringIO()
+        with (
+            patch.object(MODULE, "_sandbox_bootstrap", return_value=("wsb", "0.8.114.0", [])),
+            patch.object(MODULE, "_raw_binary") as visual,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(MODULE.main(["sandbox-list"]), 0)
+        self.assertEqual(json.loads(output.getvalue())["environments"], [])
+        visual.assert_not_called()
+
     def run_exec(self, response, *options):
         output = StringIO()
         with (
