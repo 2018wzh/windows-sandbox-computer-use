@@ -1,66 +1,38 @@
 # Windows Sandbox Computer Use
 
-A Windows-only agent skill for creating, inspecting, sharing scoped directories with, and visually controlling Windows Sandbox through the current `wsb` CLI and IronRDP Agent.
-
-The control path is deliberately singular:
-
-```text
-wsb / SandboxCore -> IronRDP NamedPipe -> screenshots and remote input
-```
-
-It does not connect to ordinary RDP hosts, automate the local Sandbox window, or fall back to legacy Windows Sandbox clients.
+A Windows-only agent skill for controlling Windows Sandbox. The skill follows Codex's unified Computer Use workflow for Windows apps. Discover guest windows, inspect accessibility state or screenshots, and operate controls through an app object. The Microsoft Store `wsb` CLI provides lifecycle, guest commands and scoped shares.
 
 ## Requirements
 
-Command execution, batching, sharing and IP queries need only Python and the current
-Store wsb CLI. Node sessions reduce repeated tool calls. IronRDP and an image callback
-are required only for visual control. Commands execute in the selected Sandbox with
-explicit working directory/context and bounded wait time; batches stop on failure.
-The native CLI returns exit codes but does not capture stdout/stderr.
+Native lifecycle, commands, sharing and IP queries run through the Microsoft Store
+Windows Sandbox CLI. This adapter targets the `wsb` interface in runtime 0.8.114.0.
+Commands support an explicit working directory and user context, and batches stop
+on failure. The native CLI reports guest exit codes without capturing guest output.
 
 - Windows 11 with the Store-delivered Windows Sandbox runtime and a working `wsb` CLI
 - Windows Sandbox enabled by the operator
 - Python 3.10 or newer
-- Node.js 22 or newer and a persistent Node REPL with image display
-- An audited IronRDP Agent build compatible with the installed Sandbox control plane and this skill's TLS/hostname-validation requirements, on `PATH`, in Cargo's user bin directory, or selected through `IRONRDP_AGENT_BIN`
+- Node.js 22 or newer for persistent sessions and command batching
+- [WinApp CLI 0.8.0 or newer](https://github.com/microsoft/winappCli/releases) (`winapp.exe` on `PATH`) and a persistent Node REPL with image display for visual sessions
 
-### Visual dependency blocker
+The first visual connection prepares the selected Sandbox and starts the WinApp CLI
+agent. Preparation uses managed bootstrap shares, enables Developer Mode and adds
+a guest firewall rule. Visual operations need connectivity between the host and
+guest. Mouse and keyboard input need a connected, nonminimized Sandbox client and
+an unlocked desktop. The client can sit behind other windows. WinApp CLI moves it
+behind the window you were using once connected. Initial connection or reconnect
+may briefly take focus. [WinApp CLI Sandbox documentation](https://learn.microsoft.com/en-us/windows/apps/dev-tools/winapp-cli/sandbox-execution)
 
-IronRDP Agent 0.1.0 is not compatible with the visual security contract above.
-Its Sandbox NamedPipe implementation forces TLS and CredSSP off, including after
-property overrides. The adapter rejects that version for `doctor` and
-`sandbox-connect`; native `wsb` execution, listing and scoped sharing remain available.
-Do not install or rebuild 0.1.0 as a visual compatibility fix.
-
-The audited [upstream source](https://github.com/Devolutions/IronRDP/blob/d5e70f02b670dbe79ad7ef47203bfa82d32c16f4/crates/ironrdp-agent/src/sandbox.rs#L34-L45)
-still enforces that behavior. Its [discovery implementation](https://github.com/Devolutions/IronRDP/blob/d5e70f02b670dbe79ad7ef47203bfa82d32c16f4/crates/ironrdp-agent/src/sandbox_grpc.rs#L28-L44)
-uses the private WindowsSandboxServer SID-MD5 pipe contract. A failure to open that
-control-plane pipe is distinct from NamedPipe RDP's security configuration; neither
-proves credential disclosure. Local pipe access control does not establish the
-TLS/hostname validation required here.
-
-Microsoft's [documented CLI](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli)
-offers native commands and a window-opening `connect`, not a documented headless
-framebuffer/input replacement. Visual use remains blocked until an audited upstream
-path satisfies both current control-plane discovery and the required validation.
-Keep the existing Sandbox; do not guess pipes, extract credentials, bypass validation,
-or automate the host Sandbox window.
-
-For runtime 0.8.114, inspection of the shipped `SandboxCommon.Grpc.GrpcServer`
-shows the current control-plane endpoint includes both identity contexts:
-`wsandbox/<Guid(MD5(UTF-8(User SID)))>-<Guid(MD5(UTF-8(Owner SID)))>`.
-The owner must come from the token's Owner SID, not be assumed equal to User.
-The official client first activates a missing server, then performs a bounded
-connection wait. Run native `wsb list --raw` before non-credential IronRDP
-enumeration. Repairing that discovery expression does not change the separate
-visual security blocker above or authorize a NamedPipe RDP connection.
+For strictly headless use, use the native `wsb` commands. Guest commands in the
+`ExistingLogin` context still need a guest login. WinApp CLI can open or restore
+the client during visual setup or recovery.
 
 ## Install with the Codex plugin Marketplace
 
-Register the repository Marketplace and install the plugin:
+From this checkout, register the local Marketplace and install the plugin.
 
 ```sh
-codex plugin marketplace add 2018wzh/windows-sandbox-computer-use --ref v1.1.0
+codex plugin marketplace add .
 codex plugin add windows-sandbox-computer-use@windows-sandbox-tools
 ```
 
@@ -72,10 +44,10 @@ $windows-sandbox-computer-use
 
 ## Install with `npx skills`
 
-Install globally for Codex:
+Install this checkout globally for Codex.
 
 ```sh
-npx skills add 2018wzh/windows-sandbox-computer-use \
+npx skills add . \
   --skill windows-sandbox-computer-use \
   --agent codex \
   --global \
@@ -85,7 +57,7 @@ npx skills add 2018wzh/windows-sandbox-computer-use \
 List the skill without installing it:
 
 ```sh
-npx skills add 2018wzh/windows-sandbox-computer-use --list
+npx skills add . --list
 ```
 
 ## Validate the environment
@@ -95,24 +67,39 @@ After loading the skill, use its adapter from the installed skill directory:
 ```sh
 python scripts/sandbox_cua.py doctor
 python scripts/sandbox_cua.py sandbox-list
-python scripts/sandbox_cua.py status
 ```
 
-`doctor` reports native command capabilities separately from visual dependency failures.
-A successful dependency check does not verify a visual connection: require the stable
-Connected wait, a fresh screenshot, a screenshot-grounded action, and a fresh result.
-Newer version numbers alone do not establish compatibility.
+Use `sandbox-list` to inspect the native runtime. `doctor` includes the native
+capabilities in its error response when the visual dependency is unavailable.
 
-## Persistent visual control
+## Start a Sandbox
 
-The skill uses a persistent JavaScript session with automatic screenshot display,
-single-use observations, coordinate bounds, one input followed by refresh, and
-explicit recovery after unknown outcomes. Safety and confirmation references are
-bundled. The session uses the existing Python adapter and Node built-ins.
+```sh
+python scripts/sandbox_cua.py sandbox-start
+```
 
-This aligns the visual workflow with Computer Use. IronRDP does not expose guest
-accessibility trees, app/window enumeration or per-window capture. See the skill
-references for initialization and API examples.
+The command returns the new Sandbox ID. Pass `--config FILE` to load startup
+settings from a `.wsb` XML file. Startup disables clipboard, microphone, camera,
+and printer redirection. Use `sandbox-share` to mount directories after startup.
+Guest commands in the default `ExistingLogin` context require an active guest login.
+
+Use `sandbox-stop SANDBOX_ID` to destroy an explicitly authorized Sandbox and
+discard its guest state.
+
+## Control a guest app
+
+Initialize the session as shown in the [skill entrypoint](plugins/windows-sandbox-computer-use/skills/windows-sandbox-computer-use/SKILL.md). Run `sandboxCua.getState()`, choose the intended guest window, then bind it by its returned ID.
+
+```js
+globalThis.app = await sandboxCua.getApp({ windowId: selectedWindow.id });
+```
+
+The initial accessibility tree is displayed automatically. Use `app.click(index)`
+for a returned control, or capture with `app.getScreenshot()` and click a
+window-relative point. Read the latest state to verify the result. See the
+[API](plugins/windows-sandbox-computer-use/skills/windows-sandbox-computer-use/references/api.md)
+for supported input and Sandbox operations. A browser inside the guest appears
+as a Windows app.
 
 ## Scoped directory sharing
 
@@ -135,7 +122,7 @@ python scripts/sandbox_cua.py sandbox-share \
   --allow-write
 ```
 
-The adapter rejects filesystem roots, missing directories, relative Sandbox paths, parent traversal, unknown Sandbox IDs, generic RDP credentials, and generic RDP connection options.
+The adapter rejects filesystem roots, missing directories, relative Sandbox paths, parent traversal and unknown Sandbox IDs.
 
 ## Development
 
@@ -159,4 +146,4 @@ This skill controls an isolated Windows desktop and can expose explicitly select
 
 ## License
 
-MIT. IronRDP is an external dependency and is not redistributed by this repository.
+MIT. WinApp CLI is a separate dependency.

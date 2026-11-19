@@ -1,80 +1,44 @@
-# Persistent visual workflow
+# Guest app workflow
 
-Initialize from SKILL.md once per Node REPL session. Keep the selected Sandbox and
-latest observation on `globalThis`; use block-scoped temporary variables in examples.
-Print metadata with `nodeRepl.write(JSON.stringify(value))`. Screenshots are displayed
-automatically by the session's callback; do not emit, save, or decode them again just
-to inspect them.
+Initialize from SKILL.md. Use the persistent Node REPL for app interaction. Discovery, app selection and observation display their results internally.
 
-## Select and observe
-
-Inspect `list_sandboxes()` before selecting an ID. If multiple Sandboxes could match
-the task, resolve the target with the user. Never pick the first arbitrary candidate.
-Run `status()`; investigate a failure before deciding to call `start_daemon()`.
-Create a Sandbox only when requested, using the lifecycle adapter. Do not replace an
-existing session belonging to another task. The selected daemon must be exclusively
-used by this session; no concurrent external client may reconnect or inject input.
+## Discover and select
 
 ```js
-await sandbox.connect(selectedId); // One Id from the inspected environment list.
-globalThis.state = await sandbox.get_state();
+globalThis.inventory = await sandboxCua.getState();
 ```
 
-Stop the cell and inspect the image. Identify the intended guest application and its
-editable surface, dimensions, focus, overlays, dialogs and lock state. There is no
-guest window enumeration or accessibility tree. Use visually grounded taskbar or
-keyboard navigation to select the app. Do not invent window handles or element indexes.
-
-## One action and refresh
-
-In the next cell, perform exactly one action derived from the inspected state:
+Choose a single returned window by app and title and store its entry as `selectedWindow`. Use `listWindows()` to find an owned dialog or recover after launch. To open an installed guest app, call `sandboxCua.computer.launch_app({ app: 'notepad.exe' })`, then refresh inventory before selecting its window.
 
 ```js
-{
-  const observed = globalThis.state;
-  globalThis.state = null;
-  globalThis.state = await sandbox.click({ state: observed, x: 420, y: 260 });
-}
+globalThis.app = await sandboxCua.getApp({ windowId: selectedWindow.id });
 ```
 
-The call refreshes and displays the result. Stop and inspect it before choosing another
-action. Coordinates are full-frame pixels, not host-screen or window-relative pixels.
-The module rejects out-of-frame points, stale observation objects and concurrent calls.
-It cannot detect unrelated guest UI changes after capture: reobserve if time passed,
-focus/layout changed, a modal appeared, or someone else interacted with the desktop.
+This displays the initial accessibility tree. Use control indexes from the latest tree when available. Use the window screenshot for custom controls, charts, artwork and when the tree lacks the needed detail. An app screenshot may bring its window to the foreground.
 
-For typing, first click the observed editable work surface. Inspect the refreshed
-image to verify the caret/focus, then type in a separate cell:
+## Act and observe
+
+Use the index displayed for the desired control. Read state after the action before making the next decision:
 
 ```js
-{
-  const observed = globalThis.state;
-  globalThis.state = null;
-  globalThis.state = await sandbox.type_text({ state: observed, text: 'Hello' });
-}
+await app.click(12);
+await app.getAXState();
 ```
 
-Window titles alone do not establish text focus. Use `press_key` for Enter, Tab,
-arrows and chords; literal text cannot contain control characters. Inspect partial
-text before retrying so a timeout does not cause duplication. Prefer keyboard
-navigation when clearly grounded. For canvas drawing use `drag`.
+Use `getScreenshot()` or `getAXStateAndScreenshot()` when you need pixels. Inspect the displayed image in one cell, then act on those window-relative coordinates:
+
+```js
+await app.click([420, 260]);
+await app.getScreenshot();
+```
+
+Before entering text, establish focus in the editable work surface. For keyboard input, activate the selected window if necessary through `sandboxCua.computer.activate_window({ window: selectedWindow })` and observe focus again. Type literal text with `typeText`; send Enter, Tab and shortcuts with `pressKey`. Use `setValue` for editable UI Automation controls that expose a value.
+
+Batch actions only when each next action has an established target and outcome does not affect the choice, such as typing into observed focus and then using a known Enter shortcut. Element indexes and image coordinates require a current observation. Refresh after an action, focus change, modal, resize, another workflow's interaction or session reset.
 
 ## Recovery and completion
 
-- Never retry input automatically. A failure can mean input happened but refresh did
-  not; `get_state()` and inspection must precede a retry.
-- On a lightweight status timeout, wait two seconds and retry once. If it fails again,
-  inspect adapter logs and report the error; do not start a second daemon blindly.
-- On capture failure discard all coordinates. Check status and logs, then retry one
-  capture if Connected. Stop on persistent failure, lock, security/privacy prompts,
-  or ambiguous target state. Ask the user to unlock or handle prohibited dialogs.
-- After a Node reset, reinitialize, inspect the environment list and reconnect the
-  authorized target. Old observations are invalid. Never reconstruct them.
-- When a turn is interrupted, stop input. Reobserve before resuming.
-- Use screenshots to verify the requested visible outcome. A successful CLI command,
-  Connected state, or cached frame does not prove successful interaction.
-- `disconnect()` releases control; it does not destroy the Sandbox. Use an explicit
-  lifecycle stop only when destruction is within the user's authorized scope.
-
-For a browser inside the guest, stay on this Sandbox visual surface. Host Browser Use
-tabs cannot be assumed to represent the guest browser.
+- When a modal blocks the selected window, refresh the inventory and bind the modal by its returned ID. Return to the original window once the modal closes.
+- If input fails, reobserve the affected app before deciding whether to repeat it. If binding failed, select a fresh guest window. Use `sandboxCua.sandbox.status()` for connection or readiness errors.
+- Stop input immediately on interruption, a lock screen or a security prompt. Recover using a fresh observation.
+- Complete the task when the displayed app state shows the requested result. Report it in the current chat. End the Sandbox itself only when authorized.

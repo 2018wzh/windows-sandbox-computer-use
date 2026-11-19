@@ -22,7 +22,9 @@ Do not include live credentials, private screenshots, host paths, or confidentia
 - The skill operates only an authorized Windows Sandbox.
 - Directory sharing is read-only unless `--allow-write` is explicitly selected.
 - The adapter rejects host filesystem roots and path traversal.
-- The repository does not bundle IronRDP Agent or Windows Sandbox binaries.
+- Startup disables clipboard, printer, microphone and camera redirection. Startup XML accepts a limited set of settings. Use `wsb share` for scoped mappings.
+- The repository depends on separately installed WinApp CLI and Windows Sandbox binaries.
 - The adapter does not expose passwords, generic RDP targets, certificate bypasses, clipboard redirection or whole-volume redirection.
 - Authorized guest commands use native wsb exec. They can modify guest state and explicitly writable shares. The default context is ExistingLogin; System is explicit. No guest command is evaluated by a host shell.
-- IronRDP Agent 0.1.0 forces TLS/CredSSP off on its Sandbox NamedPipe path. The source adapter rejects that build for visual diagnostics and connection. Native wsb operations do not depend on IronRDP. Local named-pipe access control is separate from the TLS/hostname validation required by this skill; no credential disclosure is inferred from the absence of TLS alone.
+- Every visual operation is bound to a selected Sandbox GUID with WinApp CLI's `--expect-sandbox`. UI commands explicitly target `--on sandbox`.
+- WinApp CLI stages its own bootstrap shares and starts its authenticated guest agent. Its setup enables Developer Mode and adds a scoped firewall rule inside the selected Sandbox. Native `wsb` operations are available independently.

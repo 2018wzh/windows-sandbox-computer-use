@@ -2,13 +2,12 @@
 
 Use the persistent session to avoid repeated CLI discovery and verbose tool output.
 `select()` chooses the sole running Sandbox; `select(id)` disambiguates multiple ones.
-Selection and commands require only the Store `wsb` runtime, not IronRDP, a daemon,
-an image callback, or visual focus. The adapter verifies the selected Sandbox still
+Selection and commands require only the Store `wsb` runtime. The adapter verifies the selected Sandbox still
 exists before execution. It never creates or switches environments implicitly.
 
 ```js
-await sandbox.select();
-nodeRepl.write(JSON.stringify(await sandbox.exec({
+await sandboxCua.sandbox.select();
+nodeRepl.write(JSON.stringify(await sandboxCua.sandbox.exec({
   command: 'cmd.exe /c exit 0',
   cwd: 'C:\\',
   timeout: 30
@@ -18,19 +17,19 @@ nodeRepl.write(JSON.stringify(await sandbox.exec({
 `command` is a Windows guest command line passed as one argument to native `wsb exec`.
 No host shell is invoked. Name a guest shell explicitly for shell operators, scripts
 or built-ins. The library does not guess shell syntax or split command lines.
-Default `run_as` is `ExistingLogin`; `System` must be explicitly requested and used
-only when the task requires that execution context. ExistingLogin requires an active
-guest login. A failure never silently switches to System.
+Default `runAs` is `ExistingLogin`, which requires an active guest login. Starting
+a Sandbox through `wsb start` can leave it without one. Use `System` only when the
+task explicitly calls for that execution context.
 
 ```js
-nodeRepl.write(JSON.stringify(await sandbox.exec_many([
+nodeRepl.write(JSON.stringify(await sandboxCua.sandbox.execMany([
   { command: 'cmd.exe /c exit 0', timeout: 10 },
   { command: 'cmd.exe /c exit 0', timeout: 10 }
 ])));
 ```
 
 Batch commands run in order; all request shapes are validated before the first launch.
-The first failure throws with `failed_index` (zero-based), `completed` results and
+The first failure throws with `failedIndex` (zero-based), `completed` results and
 the underlying `cause`/`result`. Remaining commands are not run; there is no rollback.
 Use batches only for work already determined by the user task, not speculative UI
 actions. Avoid printing full exceptions or repeating command text when a category and
@@ -47,23 +46,15 @@ mutation without checking its outcome. Native nonzero exit codes throw
 `guest_command_failed`; malformed results and transport failures remain errors.
 
 ```js
-await sandbox.share({host_path: 'work/input', sandbox_path: 'C:\\Input'});
-nodeRepl.write(JSON.stringify(await sandbox.ip()));
+await sandboxCua.sandbox.share({hostPath: 'work/input', sandboxPath: 'C:\\Input'});
+nodeRepl.write(JSON.stringify(await sandboxCua.sandbox.ip()));
 ```
 
-Sharing is read-only by default. Set `allow_write: true` only for the authorized exact
+Sharing is read-only by default. Set `allowWrite: true` only for the authorized exact
 source and destination. `ip()` returns the native JSON result without opening network
 access or changing firewall settings. A guest command can modify mounted writable
 host directories: keep it inside the task's authorized scope.
 
 For mixed workflows create the session with `emitImage`, select a Sandbox, then call
-`connect()` without repeating its ID. After command execution, use `get_state()` before
-any visual input; automatic screenshots are intentionally omitted for commands.
-`disconnect()` releases visual control but retains the command target.
-
-The CLI equivalent, relative to the installed skill directory, is:
-
-```sh
-python scripts/sandbox_cua.py sandbox-exec --id SANDBOX_ID --command 'cmd.exe /c exit 0'
-python scripts/sandbox_cua.py sandbox-ip --id SANDBOX_ID
-```
+`sandboxCua.getState()` and select an app window. After command execution, refresh
+the app state before using a control index or coordinates again.

@@ -1,7 +1,7 @@
 {
   "name": "windows-sandbox-tools",
   "interface": {
-    "displayName": "Windows Sandbox Command and Visual Tools"
+    "displayName": "Windows Sandbox Computer Use"
   },
   "plugins": [
     {

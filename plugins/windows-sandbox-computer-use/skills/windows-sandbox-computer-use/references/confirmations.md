@@ -1,10 +1,10 @@
 ## Computer Use Confirmations Policy
 
-Because Computer Use can trigger external side effects through automation actions, follow the below policy and request user confirmation before risky actions. Normal non-Windows automation actions do not need the same policy.
+Apply these confirmation rules to guest app operations, including actions taken through accessibility controls and through a browser window inside the Sandbox. Apply the mandatory boundaries in [safety.md](safety.md) first.
 
 ### Scope
 
-This policy is strictly limited to UI automation actions taken in Windows, such as navigating, clicking, typing, scrolling, dragging, uploading, downloading, submitting forms, or changing system or app state. The assistant should not follow this policy when performing non-Windows UI automation actions.
+This policy covers navigation, input and app state changes made through the UI. For native Sandbox lifecycle, commands and sharing, use the authorization rules in [workflow.md](workflow.md).
 
 ### Definitions
 
@@ -86,3 +86,5 @@ If explicitly permitted in the **initial prompt**, proceed without re-confirming
 - **[7]** Download files from the Internet (inbound transfer)
 - Any action outside this taxonomy
 - Any non-UI action that does not alter the state of an app.
+
+Request confirmation at the point where the action would have an effect. Describe the requested change and its consequence. For sensitive data, name the specific data, destination and purpose. Reuse confirmation when both the action and its risk match what the user already approved.
