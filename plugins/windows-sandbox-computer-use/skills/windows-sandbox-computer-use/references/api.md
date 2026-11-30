@@ -1,63 +1,52 @@
-# Windows Sandbox Computer Use API
+# Persistent session API
 
-Initialize the persistent session from SKILL.md. In these signatures `cua` denotes the returned Sandbox client, stored as `sandboxCua` in the examples. The same session handles inventory, window bindings and Sandbox operations.
+Exported by `scripts/sandbox_session.mjs` using Node.js built-ins only.
 
-## Discovery
-
-```ts
-type ObservationOptions = { emit?: boolean };
-type StateOptions = ObservationOptions & { disableDiffing?: boolean };
-type WindowInfo = { id: string; app: string; title: string; owner?: string };
-type AppInfo = { id: string; displayName: string; isRunning: true; windows: WindowInfo[] };
-type State = { apps: AppInfo[]; browsers: [] };
+```js
+createSandbox({ emitImage, python = 'python', endpoint })
 ```
 
-| Method | Behavior |
-| --- | --- |
-| `cua.getState(options?)` | Display and return the Sandbox app inventory |
-| `cua.listApps(options?)` | Display and return apps grouped by running process name |
-| `cua.listWindows(options?)` | Display and return guest windows and owned dialogs |
-| `cua.getApp({ windowId })` | Bind a window by its returned ID, display its AX state and return an app |
-| `cua.computer.launch_app({ app })` | Launch by returned app ID, executable name, or drive-absolute guest `.exe` path. Refresh the inventory afterward |
-| `cua.computer.activate_window({ window })` | Bring the returned guest window to the foreground |
-| `cua.rewriteDocumentation()` | Display this API reference again |
+`emitImage` is optional for command-only workflows and required for visual control; it receives `{ bytes: Buffer, mimeType: 'image/png' }`. `endpoint` selects an explicit IronRDP daemon IPC endpoint when isolating sessions.
 
-With one running Sandbox, discovery selects it. With several, select by explicitly returned ID. With none, inventory methods return empty arrays. App discovery describes running windows. Guest browsers appear in the app inventory.
+## Native headless command & lifecycle methods (no RDP required)
 
-## App
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `list_sandboxes()` | `{ ok, operation, wsb_version, count, environments }` | Lists running Windows Sandboxes via `wsb list --raw`. |
+| `select(id?)` | `{ id }` | Selects the sole running Sandbox, or verifies an explicit ID. Requires no active visual connection. |
+| `start({ config?, timeout? }?)` | `{ ok, operation, sandbox_id }` | Starts a headless Sandbox via native `wsb start` with redirections disabled and selects its ID. |
+| `stop(id?)` | `{ ok, operation, sandbox_id }` | Stops the authorized Sandbox via native `wsb stop`. Disconnect visual control first if stopping the connected target. |
+| `exec(commandOrRequest)` | `{ ok, operation, exit_code, elapsed_ms, stdout: null, stderr: null }` | Runs one guest command via `wsb exec`. Request: `{ command, cwd?, run_as?, timeout? }` (`run_as`: `'ExistingLogin'` or `'System'`; `timeout`: `1..300`). |
+| `exec_many(requests)` | `Result[]` | Runs 1–32 commands in order. Validates all requests first and stops at the first failure (`failed_index`, `completed`, `category`, `result`). |
+| `ip()` | `{ ok, operation, result }` | Returns the selected Sandbox's IP information via `wsb ip --raw`. |
+| `share({ host_path, sandbox_path, allow_write? })` | `{ ok, operation, sandbox_id, host_path, sandbox_path, mode, response }` | Shares one existing host directory into the selected Sandbox via `wsb share --raw`. Read-only by default. |
 
-| Method | Behavior |
-| --- | --- |
-| `getAXState(options?)` | Display and return the current accessibility tree as text |
-| `getScreenshot(options?)` | Display a single window PNG and return its bytes |
-| `getAXStateAndScreenshot(options?)` | Display both and return `{ state, screenshot }` |
-| `click(indexOrPoint, { mouseButton?, clickCount?, screenshotId? }?)` | Click a control or a window-relative `[x, y]`. Left and right (or `l` and `r`), single or double |
-| `drag(from, to, { screenshotId? }?)` | Drag between two positions in the current window image |
-| `scroll(index, direction, distance?)` | Scroll at a control by wheel detents, default 1. Directions `up`, `down`, `left`, `right`, or their initials |
-| `pressKey(key)` | Press a key or chord such as `Control_L+a` or `Return` |
-| `typeText(text)` | Send up to 4096 literal characters into the current focus |
-| `setValue(index, value)` | Set an editable control value through UI Automation |
-| `performSecondaryAction(index, action)` | Apply an action listed on that control in the latest AX state |
-| `paste(…)`, `selectText(…)` | Return `unsupported_capability` |
+## Headless visual methods (`ironrdp-agent >= 0.1.1`)
 
-An action returns `void`. Query state before choosing the next state-dependent action. A new observation replaces the last one, and an input attempt or native mutation consumes it. AX reads return a bounded tree on each call. For Edge, WinApp inspects the page document subtree. If deeper elements are omitted, the result also includes the bounded document text exposed by Windows UI Automation. Use control indexes from the tree for input. `emit: false` suppresses inventory and text output. Windows screenshot methods always display their output. Each returns one PNG, so coordinate operations can omit `screenshotId`. Select a modal dialog separately if it owns the target controls.
+| Method | Returns | Notes |
+| --- | --- | --- |
+| `doctor()` | `{ ok, operation, ironrdp_version, ironrdp_binary, wsb_binary, wsb_version, running_sandboxes, command_capabilities, visual_available, capabilities }` | Verifies `wsb` and `ironrdp-agent >= 0.1.1`. On visual dependency failure, the error payload still includes native `wsb` capabilities with `visual_available: false`. |
+| `status()` | `{ ok, operation, status }` | Queries the IronRDP daemon session state. |
+| `start_daemon()` | `{ ok, operation, pid, log, state }` | Starts a managed IronRDP daemon if none is running on the selected endpoint. |
+| `connect(id?)` | `{ id }` | Verifies the running ID via `wsb`, connects headlessly over NamedPipe RDP, and waits 8s for a stable `Connected` state. |
+| `get_state()` | `Observation` | Captures a connected full-frame PNG, displays it via `emitImage`, deletes the temp file, and returns an observation token. |
+| `click({ state, x, y, mouse_button?, click_count? })` | `Observation` | Clicks at full-frame `[x, y]` (`left`/`middle`/`right`/`x1`/`x2`, `1..3`) and returns a fresh observation. |
+| `drag({ state, from_x, from_y, to_x, to_y })` | `Observation` | Drags between two full-frame coordinates and returns a fresh observation. |
+| `scroll({ state, x, y, delta, horizontal? })` | `Observation` | Moves to `[x, y]`, scrolls by wheel `delta` (`-32768..32767`), and returns a fresh observation. |
+| `press_key({ state, key })` | `Observation` | Presses a key or `+`-joined chord (e.g. `'Return'`, `'Control_L+a'`) and returns a fresh observation. |
+| `type_text({ state, text })` | `Observation` | Types literal Unicode text (no control characters; chunked at 96 chars) and returns a fresh observation. |
+| `disconnect()` | `void` | Disconnects the headless RDP session while leaving the daemon and Sandbox running. |
 
-Native physical input uses the guest foreground. Activate the window before typing if needed, then inspect the current focus. When the screenshot and the guest window bounds disagree, the screenshot is available for inspection and coordinate actions return `unsupported_capability`. Clipboard paste, text range selection, exact coordinate scrolling, middle clicks, mouse holds and key duration also return this error.
+## Observation shape
 
-## Sandbox
+```ts
+type Observation = Readonly<{
+  sandbox: Readonly<{ id: string }>;
+  screenshotId: string;
+  width: number;
+  height: number;
+  accessibility: null;
+}>;
+```
 
-| Method | Behavior |
-| --- | --- |
-| `list()` | Return the running environments and their IDs |
-| `select(id?)` | Bind a running Sandbox. Omitting the ID requires exactly one candidate |
-| `start({ config?, timeout? }?)` | Start a new Sandbox and select the returned ID. Optional configuration is a local `.wsb` file |
-| `stop(id?)` | Stop the explicitly authorized Sandbox, defaulting to the selection |
-| `doctor()` | Return dependency and native command availability |
-| `status()` | Read the selected Sandbox's WinApp guest readiness |
-| `ip()` | Return the selected Sandbox's guest IP information |
-| `exec(commandOrRequest)` | Execute a guest command. A request has `command`, optional `cwd`, `runAs`, and `timeout` in seconds |
-| `execMany(requests)` | Execute 1–32 commands in order. Validate first and stop at the first failure |
-| `share({ hostPath, sandboxPath, allowWrite? })` | Map one host directory. Default read-only |
-| `getScreenshot()` | Display and return the guest's full desktop PNG |
-
-The native methods return structured results. Command results include an exit code. An unknown outcome requires checking guest state before retrying. A new Sandbox selection or a stop invalidates old window bindings. The session cleans up temporary PNGs immediately after reading them.
+Every input call requires the latest `Observation`, validates full-frame pixel bounds before sending input, consumes the observation immediately, and refreshes with a new connected screenshot. Native `exec`, `exec_many`, `share`, `start`, `stop`, and `disconnect` invalidate any prior observation.

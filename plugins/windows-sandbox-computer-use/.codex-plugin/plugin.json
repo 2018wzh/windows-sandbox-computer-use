@@ -1,7 +1,7 @@
 {
   "name": "windows-sandbox-computer-use",
-  "version": "3.0.0",
-  "description": "Control Windows Sandbox apps with the unified Computer Use workflow and manage scoped guest resources.",
+  "version": "4.0.0",
+  "description": "Execute guest commands, batch tasks, share scoped directories and headlessly control Windows Sandbox with wsb and IronRDP.",
   "author": {
     "name": "2018wzh",
     "url": "https://github.com/2018wzh"
@@ -12,15 +12,16 @@
   "keywords": [
     "windows-sandbox",
     "computer-use",
-    "winappcli",
+    "headless",
+    "ironrdp",
     "codex",
     "agent-skill"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Windows Sandbox Computer Use",
-    "shortDescription": "Control apps in Windows Sandbox",
-    "longDescription": "Choose a Sandbox window, inspect its accessibility tree or screenshot, and interact with the app. Run guest commands and share scoped directories through wsb.",
+    "shortDescription": "Headless guest commands and visual Sandbox control",
+    "longDescription": "Native wsb headless lifecycle, command execution, fail-fast batches, scoped directory sharing and IP queries, plus persistent headless IronRDP visual sessions (ironrdp-agent >= 0.1.1) with automatic screenshots. Command-only workflows need no RDP. Native exec returns exit codes, not stdout/stderr; guest accessibility trees and window enumeration are unavailable.",
     "developerName": "2018wzh",
     "category": "Developer Tools",
     "capabilities": [
@@ -30,9 +31,9 @@
     ],
     "websiteURL": "https://github.com/2018wzh/windows-sandbox-computer-use",
     "defaultPrompt": [
-      "Open Notepad in my Windows Sandbox and draft a short note.",
+      "Check whether this Windows Sandbox is ready for headless visual control.",
       "Share a debug directory read-only with this Windows Sandbox.",
-      "Run a command in this Windows Sandbox."
+      "Control this Windows Sandbox headlessly and verify each action visually."
     ]
   }
 }

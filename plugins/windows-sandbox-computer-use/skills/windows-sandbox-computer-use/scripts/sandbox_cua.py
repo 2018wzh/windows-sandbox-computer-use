@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Safe, observable Windows Sandbox adapter using wsb and WinApp CLI."""
+"""Safe, observable headless Windows Sandbox adapter using wsb and IronRDP Agent."""
 
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import os
 import re
@@ -19,8 +18,9 @@ from uuid import UUID, uuid4
 from xml.etree import ElementTree
 
 
-MIN_WINAPP_VERSION = (0, 8, 0)
+MIN_VERSION = (0, 1, 1)
 MAX_CAPTURED_OUTPUT = 16_384
+MAX_TEXT_CHARS = 96
 DISABLED_REDIRECTIONS = ("AudioInput", "VideoInput", "PrinterRedirection", "ClipboardRedirection")
 START_OPTIONS = {
     "vGPU": {"Default", "Enable", "Disable"},
@@ -28,6 +28,57 @@ START_OPTIONS = {
     "ProtectedClient": {"Default", "Enable", "Disable"},
     **{option: {"Disable"} for option in DISABLED_REDIRECTIONS},
 }
+
+# IBM PC/AT Set 1 scancodes as transported by RDP. Extended keys use an E0 prefix.
+SCANCODES = {
+    "ESC": 0x01,
+    "BACKSPACE": 0x0E,
+    "TAB": 0x0F,
+    "ENTER": 0x1C,
+    "CTRL": 0x1D,
+    "SHIFT": 0x2A,
+    "ALT": 0x38,
+    "SPACE": 0x39,
+    "CAPSLOCK": 0x3A,
+    "F1": 0x3B,
+    "F2": 0x3C,
+    "F3": 0x3D,
+    "F4": 0x3E,
+    "F5": 0x3F,
+    "F6": 0x40,
+    "F7": 0x41,
+    "F8": 0x42,
+    "F9": 0x43,
+    "F10": 0x44,
+    "F11": 0x57,
+    "F12": 0x58,
+    "RCTRL": 0xE01D,
+    "RALT": 0xE038,
+    "HOME": 0xE047,
+    "UP": 0xE048,
+    "PAGEUP": 0xE049,
+    "LEFT": 0xE04B,
+    "RIGHT": 0xE04D,
+    "END": 0xE04F,
+    "DOWN": 0xE050,
+    "PAGEDOWN": 0xE051,
+    "INSERT": 0xE052,
+    "DELETE": 0xE053,
+}
+
+SCANCODES.update({str(index): 0x01 + index for index in range(1, 10)})
+SCANCODES["0"] = 0x0B
+SCANCODES.update(
+    {
+        "Q": 0x10, "W": 0x11, "E": 0x12, "R": 0x13, "T": 0x14,
+        "Y": 0x15, "U": 0x16, "I": 0x17, "O": 0x18, "P": 0x19,
+        "A": 0x1E, "S": 0x1F, "D": 0x20, "F": 0x21, "G": 0x22,
+        "H": 0x23, "J": 0x24, "K": 0x25, "L": 0x26,
+        "Z": 0x2C, "X": 0x2D, "C": 0x2E, "V": 0x2F, "B": 0x30,
+        "N": 0x31, "M": 0x32,
+    }
+)
+
 
 class AdapterError(RuntimeError):
     def __init__(self, category: str, message: str, **details: object):
@@ -61,6 +112,240 @@ def _fail(operation: str, error: Exception) -> NoReturn:
     raise SystemExit(1)
 
 
+def _binary() -> str:
+    configured = os.environ.get("IRONRDP_AGENT_BIN")
+    if configured:
+        return configured
+    discovered = shutil.which("ironrdp-agent")
+    if discovered:
+        return discovered
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).expanduser()
+    candidate = cargo_home / "bin" / ("ironrdp-agent.exe" if os.name == "nt" else "ironrdp-agent")
+    return str(candidate) if candidate.is_file() else "ironrdp-agent"
+
+
+def _base_args(args: argparse.Namespace) -> list[str]:
+    command = [_binary()]
+    endpoint = getattr(args, "endpoint", None) or os.environ.get("IRONRDP_AGENT_ENDPOINT")
+    if endpoint:
+        command.extend(["--endpoint", endpoint])
+    command.extend(["--backend", "daemon"])
+    return command
+
+
+def _run(
+    args: argparse.Namespace,
+    command: Sequence[str],
+    *,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[str]:
+    argv = [*_base_args(args), *command]
+    try:
+        result = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            shell=False,
+        )
+    except FileNotFoundError as error:
+        raise AdapterError("dependency_missing", f"ironrdp-agent executable not found: {_binary()}") from error
+    except subprocess.TimeoutExpired as error:
+        raise AdapterError("timeout", f"ironrdp-agent timed out after {timeout:g}s") from error
+    if result.returncode != 0:
+        message = _bounded(result.stderr or result.stdout or f"ironrdp-agent exited {result.returncode}")
+        raise AdapterError("ironrdp_error", message)
+    return result
+
+
+def _state_dir() -> Path:
+    configured = os.environ.get("IRONRDP_CUA_STATE_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    if os.name == "nt":
+        root = os.environ.get("LOCALAPPDATA")
+        if not root:
+            # Embedded runtimes may omit environment variables. Ask Windows for
+            # the user's actual directory (including redirected profiles).
+            import ctypes
+            buffer = ctypes.create_unicode_buffer(32768)
+            result = ctypes.windll.shell32.SHGetFolderPathW(None, 0x001C, None, 0, buffer)
+            if result != 0 or not buffer.value:
+                raise AdapterError("state_unavailable", "Windows LocalAppData lookup failed; set IRONRDP_CUA_STATE_DIR")
+            root = buffer.value
+        return Path(root) / "Codex" / "windows-sandbox-computer-use"
+    root = os.environ.get("XDG_STATE_HOME")
+    return (Path(root).expanduser() if root else Path.home() / ".local" / "state") / "codex" / "windows-sandbox-computer-use"
+
+
+def _parse_version(text: str) -> tuple[int, int, int]:
+    match = re.search(r"(?:ironrdp-agent\s+)?(\d+)\.(\d+)\.(\d+)", text)
+    if not match:
+        raise AdapterError("incompatible_dependency", f"unable to parse ironrdp-agent version: {_bounded(text)}")
+    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def _raw_binary(command: Sequence[str], *, timeout: float = 30.0) -> subprocess.CompletedProcess[str]:
+    try:
+        result = subprocess.run(
+            [_binary(), *command],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            shell=False,
+        )
+    except FileNotFoundError as error:
+        raise AdapterError("dependency_missing", f"ironrdp-agent executable not found: {_binary()}") from error
+    except subprocess.TimeoutExpired as error:
+        raise AdapterError("timeout", f"ironrdp-agent timed out after {timeout:g}s") from error
+    if result.returncode != 0:
+        raise AdapterError("ironrdp_error", _bounded(result.stderr or result.stdout))
+    return result
+
+
+def _visual_dependency_version() -> tuple[int, int, int]:
+    version_result = _raw_binary(["--version"])
+    version = _parse_version(version_result.stdout or version_result.stderr)
+    if version < MIN_VERSION:
+        raise AdapterError(
+            "incompatible_dependency",
+            f"ironrdp-agent {'.'.join(map(str, version))} is older than required {'.'.join(map(str, MIN_VERSION))}; "
+            "install ironrdp-agent 0.1.1 or newer with two-GUID Windows Sandbox pipe support",
+        )
+    return version
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    wsb, wsb_version, environments = _sandbox_bootstrap(require_share=True)
+    native = {
+        "wsb_binary": wsb,
+        "wsb_version": wsb_version,
+        "running_sandboxes": len(environments),
+        "command_capabilities": ["sandbox-lifecycle", "sandbox-share", "sandbox-exec", "sandbox-ip"],
+    }
+    try:
+        version = _visual_dependency_version()
+        help_text = _raw_binary(["--help-agent"]).stdout
+        required = ("daemon-start", "screenshot", "type-unicode", "sandbox start", "--sandbox-id")
+        missing = [token for token in required if token not in help_text]
+        if missing:
+            raise AdapterError("incompatible_dependency", f"ironrdp-agent help is missing: {', '.join(missing)}")
+    except AdapterError as error:
+        raise AdapterError(error.category, str(error), **native, visual_available=False) from error
+    _emit(
+        "doctor",
+        ironrdp_version=".".join(map(str, version)),
+        ironrdp_binary=_binary(),
+        **native,
+        visual_available=True,
+        capabilities=["sandbox-lifecycle", "sandbox-share", "sandbox-exec", "sandbox-ip", "screenshot", "remote-input"],
+    )
+
+
+def cmd_status(args: argparse.Namespace) -> None:
+    result = _run(args, ["status"], timeout=10)
+    _emit("status", status=_bounded(result.stdout))
+
+
+def _session_state(status: str) -> str:
+    for line in status.splitlines():
+        if line.lower().startswith("state:"):
+            state = line.split(":", 1)[1].strip()
+            if state:
+                return state
+    raise AdapterError("invalid_status", "ironrdp-agent status did not include a state")
+
+
+def cmd_wait_connected(args: argparse.Namespace) -> None:
+    deadline = time.monotonic() + args.timeout
+    connected_since: float | None = None
+    last_status = ""
+    while time.monotonic() < deadline:
+        result = _run(args, ["status"], timeout=min(5, args.timeout))
+        last_status = result.stdout
+        state = _session_state(last_status)
+        if state == "Connected":
+            if connected_since is None:
+                connected_since = time.monotonic()
+            if time.monotonic() - connected_since >= args.stable_seconds:
+                _emit("wait-connected", state=state, stable_seconds=args.stable_seconds, status=_bounded(last_status))
+                return
+        else:
+            connected_since = None
+            if state in {"Failed", "NoSession", "Disconnected"}:
+                raise AdapterError("session_terminal", _bounded(last_status))
+        time.sleep(0.25)
+    raise AdapterError("session_not_ready", f"connection was not stable before timeout; last status: {_bounded(last_status)}")
+
+
+def cmd_daemon_start(args: argparse.Namespace) -> None:
+    _visual_dependency_version()
+    try:
+        _run(args, ["status"], timeout=3)
+    except AdapterError as error:
+        if error.category in {"dependency_missing", "timeout"}:
+            raise
+    else:
+        raise AdapterError("daemon_conflict", "an ironrdp-agent daemon is already available; reuse it")
+    state_dir = _state_dir()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / "daemon.log"
+    metadata_path = state_dir / "daemon.json"
+    command = [*_base_args(args), "daemon-start"]
+    log_handle = log_path.open("ab", buffering=0)
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            shell=False,
+            start_new_session=os.name != "nt",
+            creationflags=creationflags,
+        )
+    except FileNotFoundError as error:
+        log_handle.close()
+        raise AdapterError("dependency_missing", f"ironrdp-agent executable not found: {_binary()}") from error
+    finally:
+        log_handle.close()
+    try:
+        metadata_path.write_text(
+            json.dumps({"pid": process.pid, "started_at": time.time(), "log": str(log_path)}),
+            encoding="utf-8",
+        )
+    except OSError:
+        process.terminate()
+        process.wait(timeout=5)
+        raise
+    deadline = time.monotonic() + args.wait_seconds
+    last_error = "daemon did not become ready"
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            last_error = f"daemon exited with code {process.returncode}; inspect {log_path}"
+            break
+        try:
+            _run(args, ["status"], timeout=2)
+            _emit("daemon-start", pid=process.pid, log=str(log_path), state=str(metadata_path))
+            return
+        except AdapterError as error:
+            last_error = str(error)
+            time.sleep(0.25)
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+    raise AdapterError("daemon_start_failed", f"{last_error}; daemon stopped; log: {log_path}")
+
+
 def _sandbox_id(value: str) -> str:
     try:
         return str(UUID(value))
@@ -76,6 +361,15 @@ def _require_running_sandbox(environments: Sequence[object], sandbox_id: str) ->
     }
     if sandbox_id.lower() not in running_ids:
         raise AdapterError("sandbox_not_found", f"sandbox is not running: {sandbox_id}")
+
+
+def cmd_sandbox_connect(args: argparse.Namespace) -> None:
+    _visual_dependency_version()
+    _wsb, _version, environments = _sandbox_bootstrap()
+    sandbox_id = _sandbox_id(args.id)
+    _require_running_sandbox(environments, sandbox_id)
+    result = _run(args, ["connect", "--sandbox-id", sandbox_id], timeout=args.timeout)
+    _emit("sandbox-connect", sandbox_id=sandbox_id, response=_bounded(result.stdout))
 
 
 def _host_run(command: Sequence[str], *, timeout: float = 30) -> subprocess.CompletedProcess[str]:
@@ -134,387 +428,172 @@ def _sandbox_bootstrap(*, require_share: bool = False) -> tuple[str, str, list[o
     return wsb, version, environments
 
 
-def _winapp_process(arguments: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-    binary = shutil.which("winapp.exe")
-    if not binary:
-        raise AdapterError("dependency_missing", "Install WinApp CLI 0.8.0 or newer for visual control")
-    try:
-        return subprocess.run(
-            [binary, *arguments],
-            capture_output=True,
-            encoding="utf-8-sig",
-            errors="replace",
-            timeout=timeout,
-            shell=False,
-            env={**os.environ, "WINAPP_CLI_TELEMETRY_OPTOUT": "1"},
-        )
-    except subprocess.TimeoutExpired as error:
-        raise AdapterError("winapp_timeout", "WinApp CLI timed out; the operation may have run") from error
-
-
-def _winapp_request(sandbox_id: str, command: Sequence[str], *, timeout: float = 30) -> dict | list:
-    area, verb, *options = command
-    target = ["--on", "sandbox"] if area == "ui" else ["sandbox"]
-    # Options precede any `--` delimiter in the operation arguments.
-    result = _winapp_process(
-        [area, verb, *target, "--expect-sandbox", sandbox_id, "--json", *options], timeout=timeout,
-    )
-    if result.returncode:
-        try:
-            error = json.loads(result.stderr or result.stdout)["error"]
-            message = error["message"]
-            code = error["code"]
-        except (KeyError, ValueError, TypeError):
-            pass
-        else:
-            if isinstance(message, str) and isinstance(code, str):
-                details = {"winapp_code": _bounded(code)}
-                if isinstance(error.get("userAction"), str):
-                    details["winapp_user_action"] = _bounded(error["userAction"])
-                raise AdapterError("winapp_error", message, **details)
-        raise AdapterError("winapp_error", _bounded(result.stderr or result.stdout or f"WinApp CLI exited {result.returncode}"))
-    if len(result.stdout) > 1024 * 1024:
-        raise AdapterError("invalid_winapp_result", "WinApp CLI returned too much UI state")
-    try:
-        payload = json.loads(result.stdout)
-    except ValueError as error:
-        raise AdapterError("invalid_winapp_result", "WinApp CLI did not return JSON") from error
-    expected = list if verb == "list-windows" else dict
-    if not isinstance(payload, expected) or (isinstance(payload, dict) and "error" in payload):
-        raise AdapterError("invalid_winapp_result", "WinApp CLI returned an unexpected JSON result")
-    return payload
-
-
-def cmd_doctor(_args: argparse.Namespace) -> None:
-    _wsb, wsb_version, environments = _sandbox_bootstrap(require_share=True)
-    native = {
-        "wsb_version": wsb_version,
-        "running_sandboxes": len(environments),
-        "command_capabilities": ["sandbox-lifecycle", "sandbox-share", "sandbox-exec", "sandbox-ip"],
-    }
-    try:
-        result = _winapp_process(["--version"], timeout=10)
-        match = re.search(r"(?m)^\s*(\d+)\.(\d+)\.(\d+)[ \t]*$", result.stdout)
-        if result.returncode or match is None:
-            raise AdapterError("incompatible_dependency", "Unable to read the WinApp CLI version")
-        if tuple(map(int, match.groups())) < MIN_WINAPP_VERSION:
-            raise AdapterError("incompatible_dependency", "WinApp CLI 0.8.0 or newer is required for --expect-sandbox")
-    except AdapterError as error:
-        raise AdapterError(error.category, str(error), **native, visual_available=False) from error
-    _emit("doctor", **native, winapp_version=match.group().strip(), visual_available=True)
-
-
-def _visual_status(sandbox_id: str, window: int | None = None, process: int | None = None) -> dict:
-    snapshot = _winapp_request(sandbox_id, ["target", "snapshot"], timeout=20)
-    running = snapshot.get("running")
-    attached = snapshot.get("attached")
-    desktop = snapshot.get("desktop")
-    windows = snapshot.get("windows") or []
-    if type(running) is not bool or type(attached) is not bool or not isinstance(desktop, dict) or not isinstance(windows, list):
-        raise AdapterError("invalid_winapp_result", "WinApp CLI did not return Sandbox readiness")
-    if window is not None:
-        if not running or not attached:
-            raise AdapterError("sandbox_not_ready", "The selected guest is disconnected")
-        matches = [item for item in windows if isinstance(item, dict) and item.get("hwnd") == window]
-        if len(matches) != 1 or matches[0].get("processId") != process:
-            raise AdapterError("stale_window", "The selected guest window closed or changed")
-    foreground = [
-        window["hwnd"] for window in windows
-        if isinstance(window, dict) and window.get("isForeground") is True
-        and type(window.get("hwnd")) is int and window["hwnd"] > 0
-    ]
-    return dict(
-        running=running,
-        attached=attached,
-        desktop_rendered=desktop.get("rendered") is True,
-        desktop_minimized=desktop.get("minimized") is True,
-        input_ready=desktop.get("effectiveInputReady") is True,
-        capture_ready=desktop.get("effectiveCaptureReady") is True,
-        foreground_window=foreground[0] if attached and len(foreground) == 1 else None,
-    )
-
-
-def cmd_status(args: argparse.Namespace) -> None:
-    _emit("status", **_visual_status(_sandbox_id(args.id)))
+def cmd_simple(args: argparse.Namespace, operation: str, command: Sequence[str], timeout: float = 30) -> None:
+    result = _run(args, command, timeout=timeout)
+    _emit(operation, response=_bounded(result.stdout))
 
 
 def _png_dimensions(path: Path) -> tuple[int, int]:
-    with path.open("rb") as png:
-        header = png.read(24)
+    with path.open("rb") as stream:
+        header = stream.read(24)
     if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
-        raise AdapterError("invalid_screenshot", "WinApp CLI did not write a valid PNG header")
+        raise AdapterError("invalid_screenshot", "ironrdp-agent did not write a valid PNG")
     return struct.unpack(">II", header[16:24])
 
 
-def _screenshot_origin(payload: dict, width: int, height: int) -> tuple[int, int]:
-    try:
-        coordinates = payload["coordinates"]
-        left, top, right, bottom = (coordinates["sourceBounds"][edge] for edge in ("left", "top", "right", "bottom"))
-        content = tuple(coordinates["contentRect"][edge] for edge in ("left", "top", "right", "bottom"))
-        if any(type(edge) is not int for edge in (left, top, right, bottom, *content)):
-            raise ValueError("non-integer screenshot bounds")
-        if coordinates["space"] != "screen-physical-pixels" or (right - left, bottom - top) != (width, height):
-            raise ValueError("unexpected screen coordinate mapping")
-        if content != (0, 0, width, height) or width <= 0 or height <= 0:
-            raise ValueError("unexpected screenshot content bounds")
-    except (KeyError, TypeError, ValueError) as error:
-        raise AdapterError("invalid_screenshot", "WinApp CLI did not return native desktop coordinates for this PNG") from error
-    return left, top
-
-
 def cmd_screenshot(args: argparse.Namespace) -> None:
-    if not 0 < args.timeout <= 300:
-        raise AdapterError("invalid_input", "timeout must be between 0 and 300 seconds")
-    sandbox_id = _sandbox_id(args.id)
-    path = Path(args.path).expanduser().absolute()
-    if path.suffix.lower() != ".png" or path.exists() or path.is_symlink() or not path.parent.is_dir():
-        raise AdapterError("invalid_input", "Screenshot requires a new .png path in an existing directory")
-    if args.window is not None:
-        window = args.window
-        payload = _winapp_request(sandbox_id, [
-            "ui", "screenshot", "--window", str(window), "--output", str(path)
-        ], timeout=args.timeout)
-        width, height = _png_dimensions(path)
-        if payload.get("hwnd") != window or payload.get("windows"):
-            raise AdapterError("invalid_screenshot", "Expected a single window image; select the owned dialog separately")
-        if (payload.get("width"), payload.get("height")) != (width, height):
-            raise AdapterError("invalid_screenshot", "The reported screenshot dimensions do not match")
-        try:
-            bounds = _window_bounds(sandbox_id, window)
-        except AdapterError as error:
-            if error.category not in ("invalid_screenshot", "invalid_winapp_result"):
-                raise
-            bounds = None
-        origin = bounds[:2] if bounds and bounds[2:] == (width, height) else (None, None)
-        _emit("screenshot", width=width, height=height, origin_x=origin[0], origin_y=origin[1])
-        return
-    payload = _winapp_request(sandbox_id, ["target", "screenshot", "--output", str(path)], timeout=args.timeout)
+    path = Path(args.path).expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and not args.overwrite:
+        raise AdapterError("output_exists", f"screenshot path already exists: {path}")
+    status = _run(args, ["status"], timeout=10).stdout
+    state = _session_state(status)
+    if state != "Connected" and not args.allow_stale:
+        raise AdapterError("session_not_connected", f"refusing cached screenshot while session state is {state}")
+    _run(args, ["screenshot", str(path)], timeout=args.timeout)
     width, height = _png_dimensions(path)
-    origin_x, origin_y = _screenshot_origin(payload, width, height)
-    status = _visual_status(sandbox_id)
-    if not status["running"] or not status["attached"]:
-        raise AdapterError("sandbox_not_ready", "Sandbox detached before the screenshot observation completed")
-    _emit("screenshot", path=str(path), width=width, height=height, origin_x=origin_x, origin_y=origin_y,
-          foreground_window=status["foreground_window"])
+    _emit(
+        "screenshot",
+        path=str(path),
+        width=width,
+        height=height,
+        bytes=path.stat().st_size,
+        session_state=state,
+        stale=state != "Connected",
+    )
 
 
-EDGE_DOCUMENT = ("--type", "Document", "--", "RootWebArea")
+def _coordinate(value: int, name: str) -> str:
+    if not 0 <= value <= 65_535:
+        raise AdapterError("invalid_input", f"{name} must be between 0 and 65535")
+    return str(value)
 
 
-def _inspect_window(sandbox_id: str, window: int, depth: int, scope: Sequence[str] = ()) -> dict:
-    payload = _winapp_request(sandbox_id, [
-        "ui", "inspect", "--window", str(window), "--depth", str(depth), "--hide-offscreen", *scope,
-    ])
-    windows = payload.get("windows")
-    if not isinstance(windows, list):
-        raise AdapterError("invalid_winapp_result", "Missing window accessibility state")
-    matches = [item for item in windows if isinstance(item, dict) and item.get("hwnd") == window]
-    if len(matches) != 1 or not isinstance(matches[0].get("elements"), list):
-        raise AdapterError("invalid_winapp_result", "Missing accessibility state for the selected guest window")
-    return matches[0]
+def _mouse_button(args: argparse.Namespace, button: str, pressed: bool) -> None:
+    _run(args, ["mouse-button", "--button", button, "--pressed", str(pressed).lower()], timeout=10)
 
 
-def _window_bounds(sandbox_id: str, window: int) -> tuple[int, int, int, int]:
-    state = _inspect_window(sandbox_id, window, 1)
-    roots = state["elements"]
-    if state.get("coordinateSpace") == "physical-screen-pixels" and len(roots) == 1 and isinstance(roots[0], dict):
-        root = roots[0]
-        bounds = tuple(root.get(edge) for edge in ("x", "y", "width", "height"))
-        if all(type(value) is int for value in bounds) and min(bounds[2:]) > 0:
-            return bounds
-    raise AdapterError("invalid_screenshot", "Unable to establish the guest window bounds")
+def cmd_click(args: argparse.Namespace) -> None:
+    _run(args, ["mouse-move", "--x", _coordinate(args.x, "x"), "--y", _coordinate(args.y, "y")], timeout=10)
+    for completed in range(args.count):
+        _mouse_button(args, args.button, True)
+        try:
+            _mouse_button(args, args.button, False)
+        except AdapterError as error:
+            raise AdapterError(
+                "input_outcome_unknown",
+                f"mouse release failed after press; {completed} earlier click(s) completed: {error}",
+            ) from error
+    _emit("click", x=args.x, y=args.y, button=args.button, count=args.count)
 
 
-def cmd_list_windows(args: argparse.Namespace) -> None:
-    windows = _winapp_request(_sandbox_id(args.id), ["ui", "list-windows"], timeout=240)
-    _emit("list-windows", windows=windows)
-
-
-def _walk_elements(elements: Sequence[dict]):
-    for element in elements:
-        yield element
-        yield from _walk_elements(element.get("children", []))
-
-
-def _is_edge_document(element: dict) -> bool:
-    return element.get("type") == "Document" and element.get("automationId") == "RootWebArea"
-
-
-def _include_edge_document(sandbox_id: str, window: int, elements: list[dict]) -> str | None:
+def cmd_drag(args: argparse.Namespace) -> None:
+    start = ["mouse-move", "--x", _coordinate(args.from_x, "from-x"), "--y", _coordinate(args.from_y, "from-y")]
+    _run(args, start, timeout=10)
+    _mouse_button(args, args.button, True)
     try:
-        scoped = _inspect_window(sandbox_id, window, 8, EDGE_DOCUMENT)["elements"]
+        for step in range(1, args.steps + 1):
+            x = round(args.from_x + (args.to_x - args.from_x) * step / args.steps)
+            y = round(args.from_y + (args.to_y - args.from_y) * step / args.steps)
+            _run(args, ["mouse-move", "--x", _coordinate(x, "x"), "--y", _coordinate(y, "y")], timeout=10)
+            if args.duration_ms:
+                time.sleep(args.duration_ms / args.steps / 1000)
+    except Exception as error:
+        try:
+            _mouse_button(args, args.button, False)
+        except Exception as release_error:
+            raise AdapterError("input_outcome_unknown", f"drag and release failed: {error}; release: {release_error}") from error
+        raise AdapterError("input_outcome_unknown", f"drag failed after mouse press: {error}") from error
+    try:
+        _mouse_button(args, args.button, False)
     except AdapterError as error:
-        # Edge can expose a window without a uniquely targetable web document.
-        if error.details.get("winapp_code") in ("element_not_found", "ambiguous_selector"):
-            return None
-        raise
-    if len(scoped) != 1 or not _is_edge_document(scoped[0]):
-        raise AdapterError("invalid_winapp_result", "Expected the selected Edge document subtree")
-    document = scoped[0]
-    existing = next((element for element in _walk_elements(elements) if _is_edge_document(element)), None)
-    if existing is None:
-        elements.insert(0, document)
-    else:
-        existing.clear()
-        existing.update(document)
-
-    if any(element.get("hasMoreChildren") for element in _walk_elements([document])):
-        # The document's UIA text range includes descendants omitted from the tree snapshot.
-        value = _winapp_request(sandbox_id, ["ui", "get-value", "--window", str(window), *EDGE_DOCUMENT])
-        text = value.get("text")
-        if not isinstance(text, str):
-            raise AdapterError("invalid_winapp_result", "WinApp CLI did not return Edge document text")
-        if text.strip() and text.strip() != document.get("name"):
-            return _bounded(text)
-    return None
+        raise AdapterError("input_outcome_unknown", f"mouse release failed after drag: {error}") from error
+    _emit("drag", from_x=args.from_x, from_y=args.from_y, to_x=args.to_x, to_y=args.to_y, button=args.button)
 
 
-def cmd_inspect(args: argparse.Namespace) -> None:
-    sandbox_id = _sandbox_id(args.id)
-    elements = _inspect_window(sandbox_id, args.window, 8)["elements"]
-    text = _include_edge_document(sandbox_id, args.window, elements) if args.document else None
-    if text is None:
-        _emit("inspect", elements=elements)
-    else:
-        _emit("inspect", elements=elements, document_text=text)
+def cmd_scroll(args: argparse.Namespace) -> None:
+    if (args.x is None) != (args.y is None):
+        raise AdapterError("invalid_input", "scroll x and y must be supplied together")
+    if args.x is not None:
+        _run(args, ["mouse-move", "--x", _coordinate(args.x, "x"), "--y", _coordinate(args.y, "y")], timeout=10)
+    command = ["wheel", "--delta", str(args.delta)]
+    if args.horizontal:
+        command.append("--horizontal")
+    _run(args, command, timeout=10)
+    _emit("scroll", delta=args.delta, horizontal=args.horizontal, x=args.x, y=args.y)
 
 
-def cmd_check_window(args: argparse.Namespace) -> None:
-    _visual_status(_sandbox_id(args.id), args.window, args.process)
-    _emit("check-window")
+def _key_event(args: argparse.Namespace, scancode: int, pressed: bool) -> None:
+    _run(args, ["key-scancode", "--scancode", hex(scancode), "--pressed", str(pressed).lower()], timeout=10)
 
 
-def _key_sequence(value: str) -> str:
+def _key_code(name: str) -> int:
+    normalized = name.strip().upper()
     aliases = {
-        "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl", "return": "enter",
-        "escape": "esc", "prior": "pageup", "next": "pagedown", "alt_l": "alt", "alt_r": "alt",
-        "shift_l": "shift", "shift_r": "shift",
+        "RETURN": "ENTER", "CONTROL": "CTRL", "CONTROL_L": "CTRL", "CONTROL_R": "RCTRL",
+        "CTRL_L": "CTRL", "ALT_L": "ALT", "ALT_R": "RALT", "SHIFT_L": "SHIFT",
+        "ESCAPE": "ESC", "DEL": "DELETE", "PGUP": "PAGEUP", "PGDN": "PAGEDOWN",
     }
-    parts = [part.strip().lower() for part in value.split("+")]
-    keys = [aliases.get(part, part) for part in parts]
-    punctuation = {
-        "period": 0xBE, "greater": 0xBE, "comma": 0xBC, "less": 0xBC, "slash": 0xBF, "question": 0xBF,
-        "numpad_add": 0x6B, "numpad_subtract": 0x6D, "numpad_multiply": 0x6A,
-        "numpad_divide": 0x6F, "numpad_decimal": 0x6E,
-        "kp_add": 0x6B, "kp_subtract": 0x6D, "kp_multiply": 0x6A, "kp_divide": 0x6F, "kp_decimal": 0x6E,
-    }
-    numpad = re.fullmatch(r"(?:kp|numpad)_([0-9])", keys[-1])
-    virtual_key = 0x60 + int(numpad[1]) if numpad else punctuation.get(keys[-1])
-    modifiers = {"ctrl", "alt", "shift"}
-    named = {"enter", "tab", "esc", "space", "backspace", "delete", "insert", "home", "end",
-             "up", "down", "left", "right", "pageup", "pagedown"}
-    primary = keys[-1]
-    if (len(keys) > 4 or len(set(keys)) != len(keys) or not set(keys[:-1]) <= modifiers
-            or (virtual_key is None and primary not in named and re.fullmatch(r"[a-z0-9]|f(?:[1-9]|1[0-2])", primary) is None)):
-        raise AdapterError("invalid_input", "Use a supported key with optional Ctrl, Alt or Shift modifiers")
-    if virtual_key is not None:
-        keys[-1] = f"vk=0x{virtual_key:02x}"
-    return "+".join(keys)
+    normalized = aliases.get(normalized, normalized)
+    try:
+        return SCANCODES[normalized]
+    except KeyError as error:
+        raise AdapterError("invalid_input", f"unsupported key name: {name}") from error
 
 
-def cmd_visual_input(args: argparse.Namespace) -> None:
-    sandbox_id = _sandbox_id(args.id)
-    operation = args.operation
-    target = ["--window", str(args.window)]
-    if operation == "click":
-        command = ["click", *target]
-        if args.button == "right":
-            command.append("--right")
-        if args.count == 2:
-            command.append("--double")
-        if args.selector is not None:
-            command.extend(["--", args.selector])
-        elif args.x is None or args.y is None:
-            raise AdapterError("invalid_input", "Click requires a selector or two coordinates")
-        else:
-            command.append(f"--at={args.x},{args.y}")
-    elif operation == "drag":
-        command = ["drag", *target, "--", f"{args.from_x},{args.from_y}", f"{args.to_x},{args.to_y}"]
-    elif operation == "activate":
-        command = ["focus", *target]
-    elif operation == "set-value":
-        command = ["set-value", *target, "--", args.selector, args.value]
-    elif operation == "invoke":
-        command = ["invoke", *target, "--action", args.action, "--", args.selector]
-    else:
-        if operation == "scroll":
-            if not args.selector.strip() or "\x00" in args.selector or not args.notches or abs(args.notches) > 270:
-                raise AdapterError("invalid_input", "Scroll requires a selector and 1 to 270 signed wheel notches")
-            wheel = "--wheel-horizontal" if args.horizontal else "--wheel"
-            command = ["scroll", *target, wheel, str(args.notches), "--", args.selector]
-        elif operation == "key":
-            command = ["send-keys", *target, "--via", "send-input", "--", _key_sequence(args.key)]
-        else:
-            if not args.text or len(args.text) > 4096 or re.search(r"[\x00-\x1f\x7f]", args.text):
-                raise AdapterError("invalid_input", "Use 1 to 4096 literal characters without control keys")
-            command = ["send-keys", *target, "--via", "send-input", "--verbatim", "--", args.text]
-    status = _visual_status(sandbox_id, args.window, args.process)
-    if not status["running"] or not status["attached"]:
-        raise AdapterError("sandbox_not_ready", "The selected guest is disconnected")
-    physical = operation not in ("invoke", "set-value")
-    needs_foreground = operation in ("key", "type", "drag") or (operation == "click" and args.selector is None)
-    if physical and (not status["input_ready"] or (needs_foreground and status["foreground_window"] != args.window)):
-        raise AdapterError("sandbox_not_ready", "The guest window is not ready for input; activate or reobserve it")
-    if operation in ("click", "drag") and args.bounds is not None:
-        if tuple(args.bounds) != _window_bounds(sandbox_id, args.window):
-            raise AdapterError("stale_screenshot", "The window changed position or size; capture it again")
-    _winapp_request(sandbox_id, ["ui", *command])
-    _emit(operation)
+def cmd_key(args: argparse.Namespace) -> None:
+    code = _key_code(args.name)
+    _key_event(args, code, True)
+    try:
+        _key_event(args, code, False)
+    except AdapterError as error:
+        raise AdapterError("input_outcome_unknown", f"key release failed after press: {error}") from error
+    _emit("key", key=args.name.upper())
 
 
-def _add_visual_commands(subparsers) -> None:
-    subparsers.add_parser("doctor").set_defaults(handler=cmd_doctor)
-    status = subparsers.add_parser("status", help="inspect WinApp CLI agent and guest desktop readiness")
-    status.add_argument("--id", required=True)
-    status.set_defaults(handler=cmd_status)
-    screenshot = subparsers.add_parser("screenshot")
-    screenshot.add_argument("--id", required=True)
-    screenshot.add_argument("--window", type=int)
-    screenshot.add_argument("path")
-    screenshot.add_argument("--timeout", type=float, default=45)
-    screenshot.set_defaults(handler=cmd_screenshot)
+def cmd_hotkey(args: argparse.Namespace) -> None:
+    names = [name.strip() for name in args.keys.split(",") if name.strip()]
+    if not 2 <= len(names) <= 4:
+        raise AdapterError("invalid_input", "hotkey requires 2 to 4 comma-separated keys")
+    if len({name.upper() for name in names}) != len(names):
+        raise AdapterError("invalid_input", "hotkey must not contain duplicate keys")
+    codes = [_key_code(name) for name in names]
+    if len(set(codes)) != len(codes):
+        raise AdapterError("invalid_input", "hotkey aliases must not refer to the same key")
+    pressed: list[int] = []
+    try:
+        for code in codes:
+            _key_event(args, code, True)
+            pressed.append(code)
+        for code in reversed(codes):
+            _key_event(args, code, False)
+            pressed.remove(code)
+    except AdapterError as error:
+        cleanup_errors: list[str] = []
+        for code in reversed(pressed):
+            try:
+                _key_event(args, code, False)
+            except AdapterError as cleanup_error:
+                cleanup_errors.append(str(cleanup_error))
+        suffix = f"; cleanup failed: {'; '.join(cleanup_errors)}" if cleanup_errors else ""
+        raise AdapterError("input_outcome_unknown", f"hotkey failed after partial input: {error}{suffix}") from error
+    _emit("hotkey", keys=[name.upper() for name in names])
 
-    click = subparsers.add_parser("click")
-    click.add_argument("--x", type=int)
-    click.add_argument("--y", type=int)
-    click.add_argument("--selector")
-    click.add_argument("--button", choices=("left", "right"), default="left")
-    click.add_argument("--count", type=int, choices=(1, 2), default=1)
-    drag = subparsers.add_parser("drag")
-    for coordinate in ("from-x", "from-y", "to-x", "to-y"):
-        drag.add_argument(f"--{coordinate}", type=int, required=True)
-    for pointer in (click, drag):
-        pointer.add_argument("--bounds", type=int, nargs=4)
-    scroll = subparsers.add_parser("scroll")
-    scroll.add_argument("--selector", required=True)
-    scroll.add_argument("--notches", type=int, required=True)
-    scroll.add_argument("--horizontal", action="store_true")
-    key = subparsers.add_parser("key")
-    key.add_argument("--key", required=True)
-    literal = subparsers.add_parser("type")
-    literal.add_argument("--text", required=True)
-    activate = subparsers.add_parser("activate")
-    set_value = subparsers.add_parser("set-value")
-    set_value.add_argument("--selector", required=True)
-    set_value.add_argument("--value", required=True)
-    invoke = subparsers.add_parser("invoke")
-    invoke.add_argument("--selector", required=True)
-    invoke.add_argument("--action", required=True, choices=("invoke", "select", "toggle", "expand", "collapse"))
-    for command in (click, drag, scroll, key, literal, activate, set_value, invoke):
-        command.add_argument("--window", type=int, required=True)
-        command.add_argument("--process", type=int, required=True)
-        command.add_argument("--id", required=True)
-        command.set_defaults(handler=cmd_visual_input)
-    for verb, handler in (("list-windows", cmd_list_windows), ("inspect", cmd_inspect), ("check-window", cmd_check_window)):
-        command = subparsers.add_parser(verb)
-        command.add_argument("--id", required=True)
-        command.set_defaults(handler=handler)
-        if verb != "list-windows":
-            command.add_argument("--window", type=int, required=True)
-        if verb == "inspect":
-            command.add_argument("--document", action="store_true")
-        if verb == "check-window":
-            command.add_argument("--process", type=int, required=True)
+
+def cmd_type(args: argparse.Namespace) -> None:
+    if not args.text:
+        raise AdapterError("invalid_input", "text must not be empty")
+    if any(ord(character) < 32 or ord(character) == 127 for character in args.text):
+        raise AdapterError("invalid_input", "use key or hotkey for control characters")
+    chunks = [args.text[index:index + MAX_TEXT_CHARS] for index in range(0, len(args.text), MAX_TEXT_CHARS)]
+    completed = 0
+    try:
+        for chunk in chunks:
+            _run(args, ["type-unicode", "--text", chunk], timeout=15)
+            completed += len(chunk)
+    except AdapterError as error:
+        raise AdapterError("partial_input", f"typing failed after {completed} characters may have been entered: {error}") from error
+    _emit("type", characters=len(args.text), requests=len(chunks))
 
 
 def _start_configuration(file: str | None) -> str:
@@ -558,7 +637,8 @@ def cmd_sandbox_start(args: argparse.Namespace) -> None:
         if error.category != "timeout":
             raise
         raise AdapterError(
-            "sandbox_start_outcome_unknown", "wsb start timed out; check sandbox-list for the requested ID before retrying",
+            "sandbox_start_outcome_unknown",
+            "wsb start timed out; check sandbox-list for the requested ID before retrying",
             sandbox_id=sandbox_id,
         ) from error
 
@@ -575,7 +655,8 @@ def cmd_sandbox_start(args: argparse.Namespace) -> None:
             raise ValueError("start returned an unexpected ID")
     except (KeyError, TypeError, ValueError, AdapterError) as error:
         raise AdapterError(
-            "sandbox_start_outcome_unknown", "wsb start did not confirm the requested ID; check sandbox-list before retrying",
+            "sandbox_start_outcome_unknown",
+            "wsb start did not confirm the requested ID; check sandbox-list before retrying",
             sandbox_id=sandbox_id,
         ) from error
     _emit("sandbox-start", sandbox_id=sandbox_id)
@@ -584,6 +665,14 @@ def cmd_sandbox_start(args: argparse.Namespace) -> None:
 def cmd_sandbox_list(args: argparse.Namespace) -> None:
     _wsb, version, environments = _sandbox_bootstrap()
     _emit("sandbox-list", wsb_version=version, count=len(environments), environments=environments)
+
+
+def cmd_sandbox_config(args: argparse.Namespace) -> None:
+    _visual_dependency_version()
+    _wsb, _version, environments = _sandbox_bootstrap()
+    sandbox_id = _sandbox_id(args.id)
+    _require_running_sandbox(environments, sandbox_id)
+    cmd_simple(args, "sandbox-config", ["sandbox", "config", sandbox_id], timeout=15)
 
 
 def _sandbox_path(value: str) -> str:
@@ -676,25 +765,7 @@ def cmd_sandbox_exec(args: argparse.Namespace) -> None:
     details = dict(exit_code=exit_code, elapsed_ms=round((time.monotonic() - started) * 1000), stdout=None, stderr=None)
     if exit_code != 0:
         raise AdapterError("guest_command_failed", f"guest command exited with code {exit_code}", **details)
-    _emit(args.operation, **details)
-
-
-def cmd_launch_app(args: argparse.Namespace) -> None:
-    # Use the guest shell's process launcher because wsb waits for the command
-    # process to exit. The fixed command accepts only a single executable.
-    app = args.app
-    filename = re.fullmatch(r'[\w .()-]+\.exe', app, re.IGNORECASE)
-    drive_path = re.fullmatch(r'[A-Za-z]:\\[^<>:"|?*/\x00-\x1f]+\.exe', app, re.IGNORECASE)
-    if not (filename or drive_path) or ".." in PureWindowsPath(app).parts:
-        raise AdapterError("invalid_input", "Use an executable name or a drive-absolute guest .exe path")
-    quoted = "'" + app.replace("'", "''") + "'"
-    script = "try { Start-Process -FilePath " + quoted + " -ErrorAction Stop; exit 0 } catch { exit 1 }"
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    args.command = "powershell.exe -NoProfile -NonInteractive -EncodedCommand " + encoded
-    args.run_as = "ExistingLogin"
-    args.timeout = 30
-    args.cwd = None
-    cmd_sandbox_exec(args)
+    _emit("sandbox-exec", **details)
 
 
 def cmd_sandbox_ip(args: argparse.Namespace) -> None:
@@ -711,8 +782,84 @@ def cmd_sandbox_ip(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endpoint", help="explicit ironrdp-agent IPC endpoint")
     subparsers = parser.add_subparsers(dest="operation", required=True)
-    _add_visual_commands(subparsers)
+
+    subparsers.add_parser("doctor").set_defaults(handler=cmd_doctor)
+    subparsers.add_parser("status").set_defaults(handler=cmd_status)
+    wait_connected = subparsers.add_parser("wait-connected")
+    wait_connected.add_argument("--timeout", type=float, default=30)
+    wait_connected.add_argument("--stable-seconds", type=float, default=2)
+    wait_connected.set_defaults(handler=cmd_wait_connected)
+
+    daemon = subparsers.add_parser("daemon-start")
+    daemon.add_argument("--wait-seconds", type=float, default=10)
+    daemon.set_defaults(handler=cmd_daemon_start)
+
+    connect = subparsers.add_parser("sandbox-connect")
+    connect.add_argument("--id", required=True)
+    connect.add_argument("--timeout", type=float, default=45)
+    connect.set_defaults(handler=cmd_sandbox_connect)
+
+    subparsers.add_parser("disconnect").set_defaults(
+        handler=lambda args: cmd_simple(args, "disconnect", ["disconnect"], timeout=15)
+    )
+
+    screenshot = subparsers.add_parser("screenshot")
+    screenshot.add_argument("path")
+    screenshot.add_argument("--timeout", type=float, default=15)
+    screenshot.add_argument("--overwrite", action="store_true")
+    screenshot.add_argument("--allow-stale", action="store_true", help="diagnostic-only cached frame")
+    screenshot.set_defaults(handler=cmd_screenshot)
+
+    click = subparsers.add_parser("click")
+    click.add_argument("--x", type=int, required=True)
+    click.add_argument("--y", type=int, required=True)
+    click.add_argument("--button", choices=("left", "middle", "right", "x1", "x2"), default="left")
+    click.add_argument("--count", type=int, choices=range(1, 4), default=1)
+    click.set_defaults(handler=cmd_click)
+
+    drag = subparsers.add_parser("drag")
+    drag.add_argument("--from-x", type=int, required=True)
+    drag.add_argument("--from-y", type=int, required=True)
+    drag.add_argument("--to-x", type=int, required=True)
+    drag.add_argument("--to-y", type=int, required=True)
+    drag.add_argument("--button", choices=("left", "middle", "right"), default="left")
+    drag.add_argument("--steps", type=int, choices=range(1, 101), default=12)
+    drag.add_argument("--duration-ms", type=int, choices=range(0, 10_001), default=250)
+    drag.set_defaults(handler=cmd_drag)
+
+    scroll = subparsers.add_parser("scroll")
+    scroll.add_argument("--delta", type=int, choices=range(-32_768, 32_768), required=True)
+    scroll.add_argument("--horizontal", action="store_true")
+    scroll.add_argument("--x", type=int)
+    scroll.add_argument("--y", type=int)
+    scroll.set_defaults(handler=cmd_scroll)
+
+    key = subparsers.add_parser("key")
+    key.add_argument("--name", required=True)
+    key.set_defaults(handler=cmd_key)
+
+    hotkey = subparsers.add_parser("hotkey")
+    hotkey.add_argument("--keys", required=True, help="2-4 comma-separated key names")
+    hotkey.set_defaults(handler=cmd_hotkey)
+
+    type_parser = subparsers.add_parser("type")
+    type_parser.add_argument("--text", required=True)
+    type_parser.set_defaults(handler=cmd_type)
+
+    logs = subparsers.add_parser("logs")
+    logs.add_argument("--last", type=int, choices=range(1, 1001), default=100)
+    logs.add_argument("--substring")
+    subparsers.choices["logs"].set_defaults(
+        handler=lambda args: cmd_simple(
+            args,
+            "logs",
+            ["query-logs", "--last", str(args.last)]
+            + (["--substring", args.substring] if args.substring else []),
+            timeout=15,
+        )
+    )
 
     subparsers.add_parser("sandbox-list").set_defaults(handler=cmd_sandbox_list)
     execute = subparsers.add_parser("sandbox-exec", help="execute a guest command through wsb; returns exit code, not stdout")
@@ -722,10 +869,6 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--run-as", choices=("ExistingLogin", "System"), default="ExistingLogin")
     execute.add_argument("--timeout", type=float, default=30)
     execute.set_defaults(handler=cmd_sandbox_exec)
-    launch = subparsers.add_parser("launch-app")
-    launch.add_argument("--id", required=True)
-    launch.add_argument("--app", required=True)
-    launch.set_defaults(handler=cmd_launch_app)
     ip = subparsers.add_parser("sandbox-ip")
     ip.add_argument("--id", required=True)
     ip.set_defaults(handler=cmd_sandbox_ip)
@@ -734,6 +877,10 @@ def build_parser() -> argparse.ArgumentParser:
     sandbox_start.add_argument("--config", metavar="FILE", help="read startup settings from a Windows Sandbox XML file")
     sandbox_start.add_argument("--timeout", type=float, default=45)
     sandbox_start.set_defaults(handler=cmd_sandbox_start)
+
+    sandbox_config = subparsers.add_parser("sandbox-config")
+    sandbox_config.add_argument("id")
+    sandbox_config.set_defaults(handler=cmd_sandbox_config)
 
     sandbox_share = subparsers.add_parser("sandbox-share")
     sandbox_share.add_argument("--id", required=True)

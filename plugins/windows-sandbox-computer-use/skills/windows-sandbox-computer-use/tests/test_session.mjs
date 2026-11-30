@@ -1,204 +1,163 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, writeFile } from 'node:fs/promises';
-import { createSandboxCua } from '../scripts/sandbox_session.mjs';
+import { writeFile } from 'node:fs/promises';
+import { createSandbox } from '../scripts/sandbox_session.mjs';
 
 const id = '12345678-1234-1234-1234-1234567890ab';
-const otherId = '87654321-4321-4321-4321-ba0987654321';
-const window = { hwnd: 321, processId: 20, processName: 'Example', title: 'Editor', width: 800, height: 600 };
-const dialog = { ...window, hwnd: 322, ownerHwnd: 321 };
 
-function fixture() {
-  const calls = [], text = [], images = [], frames = [];
-  const settings = { environments: [{ Id: id }], windows: [window, dialog] };
-  const cua = createSandboxCua({
-    write: value => text.push(value),
-    emitImage: value => images.push(value),
+async function fixture() {
+  const calls = [], images = [];
+  let failure, gate;
+  const session = createSandbox({
+    emitImage: async image => images.push(image),
     run: async argv => {
       calls.push(argv);
-      if (settings.gate) await settings.gate;
-      if (settings.failure === argv[0]) throw new Error('injected failure');
-      switch (argv[0]) {
-        case 'sandbox-list': return { environments: settings.environments };
-        case 'list-windows': return { windows: settings.windows };
-        case 'inspect': {
-          if (argv.includes('--document')) {
-            return {
-              elements: [{ type: 'Document', selector: 'RootWebArea', hasMoreChildren: true }],
-              document_text: 'HOLD\nQ103 PDF export: final page missing',
-            };
-          }
-          return { elements: [
-            { type: 'Button', name: 'Expand something', isEnabled: true, selector: 'btn-1', expandState: 'Collapsed' },
-            { type: 'Edit', name: 'Document', isEnabled: true, selector: 'edit-1', hasKeyboardFocus: true },
-          ] };
-        }
-        case 'screenshot': {
-          const path = argv.find(arg => arg.endsWith('frame.png'));
-          await writeFile(path, Buffer.from('image fixture'));
-          frames.push(path);
-          return { width: 800, height: 600, origin_x: settings.viewOnly ? null : -50, origin_y: 10 };
-        }
-        default: return { ok: true, exit_code: 0 };
+      if (gate) await gate;
+      if (argv[0] === failure) throw new Error('injected failure');
+      if (argv[0] === 'sandbox-list') return { environments: [{ Id: id }] };
+      if (argv[0] === 'sandbox-start') return { ok: true, operation: 'sandbox-start', sandbox_id: id };
+      if (argv[0] === 'sandbox-stop') return { ok: true, operation: 'sandbox-stop', sandbox_id: argv[1] };
+      if (argv[0] === 'status') return { status: 'state: Connected\n' };
+      if (argv[0] === 'screenshot') {
+        await writeFile(argv[1], Buffer.from('fixture'));
+        return { path: argv[1], width: 800, height: 600, session_state: 'Connected', stale: false };
       }
+      return { ok: true };
     },
   });
-  return { cua, calls, text, images, frames, settings };
+  await session.connect(id);
+  return { session, calls, images, fail: value => { failure = value; }, block: value => { gate = value; } };
 }
 
-async function bind(f) {
-  const [window] = await f.cua.listWindows({ emit: false });
-  return await f.cua.getApp({ windowId: window.id });
-}
-
-function index(state, name) {
-  return Number(state.split('\n').find(line => line.includes(name)).match(/\[(\d+)\]/)[1]);
-}
-
-test('inventory groups apps, returns distinct window IDs and binds the requested owned dialog', async () => {
-  const f = fixture();
-  const { apps, browsers } = await f.cua.getState();
-  assert.deepEqual(browsers, []);
-  assert.equal(apps.length, 1);
-  const [parent, child] = apps[0].windows;
-  assert.notEqual(parent.id, child.id);
-  assert.equal(child.owner, parent.id);
-  assert.deepEqual(await f.cua.listWindows({ emit: false }), [parent, child]);
-  assert.equal(f.text.length, 1);
-  await f.cua.getApp({ windowId: child.id });
-  assert.match(f.text.at(-1), /Window "Editor"/);
-  assert.deepEqual(f.calls.at(-1), ['inspect', '--id', id, '--window', '322']);
-  await assert.rejects(f.cua.getApp({ windowId: 322 }), { category: 'stale_window' });
+test('one action displays fresh state and consumes the prior observation', async () => {
+  const f = await fixture();
+  const old = await f.session.get_state();
+  const fresh = await f.session.click({ state: old, x: 12, y: 20 });
+  assert.equal(f.images.length, 2);
+  assert.notEqual(fresh.screenshotId, old.screenshotId);
+  await assert.rejects(f.session.click({ state: old, x: 12, y: 20 }), /Reobserve/);
+  await assert.rejects(f.session.click({ state: { ...fresh, screenshotId: 'invented' }, x: 12, y: 20 }), /Reobserve/);
+  await f.session.click({ state: JSON.parse(JSON.stringify(fresh)), x: 12, y: 20 });
 });
 
-test('Edge binding and subsequent AX reads include document text beyond the bounded tree', async () => {
-  const f = fixture();
-  f.settings.windows = [{ ...window, processName: 'msedge', title: 'Release report' }];
-  const app = await bind(f);
-  assert.match(f.text.at(-1), /HOLD/);
-  assert.match(await app.getAXState(), /Q103 PDF export: final page missing/);
-  assert.deepEqual(f.calls.at(-1), ['inspect', '--id', id, '--window', '321', '--document']);
+test('bounds fail before injection and preserve the usable observation', async () => {
+  const f = await fixture();
+  const state = await f.session.get_state();
+  for (const point of [{ x: -1, y: 2 }, { x: 800, y: 0 }, { x: 0, y: 600 }, { x: 1.5, y: 2 }])
+    await assert.rejects(f.session.click({ state, ...point }), /Coordinates/);
+  assert.equal(f.calls.filter(c => c[0] === 'click').length, 0);
+  await assert.rejects(f.session.click({ state: { ...state, width: 1000 }, x: 900, y: 1 }), /Coordinates/);
+  await f.session.click({ state, x: 799, y: 599 });
 });
 
-test('AX indexes expire after action and cannot select controls in another window', async () => {
-  const f = fixture();
-  const app = await bind(f);
-  const expand = index(f.text.at(-1), 'Expand something');
-  await app.performSecondaryAction(expand, 'expand');
-  assert.deepEqual(f.calls.at(-1), ['invoke', '--id', id, '--window', '321', '--process', '20',
-    '--selector=btn-1', '--action', 'expand']);
-  await assert.rejects(app.click(expand), { category: 'stale_observation' });
-  const fresh = await app.getAXState({ emit: false });
-  const next = index(fresh, 'Document');
-  await assert.rejects(app.click(expand), { category: 'stale_observation' });
-  await app.setValue(next, '--flag 中文');
-  assert.equal(f.calls.at(-1).at(-1), '--value=--flag 中文');
-  await app.typeText('中文');
-  await app.pressKey('Return');
-  assert.equal(f.calls.at(-2).at(-1), '--text=中文');
-  assert.equal(f.calls.at(-1).at(-1), '--key=Return');
+test('refresh failure invalidates input state without repeating action', async () => {
+  const f = await fixture();
+  const state = await f.session.get_state();
+  f.fail('screenshot');
+  await assert.rejects(f.session.type_text({ state, text: 'hello' }), /outcome is unknown/);
+  await assert.rejects(f.session.type_text({ state, text: 'hello' }), /Reobserve/);
+  assert.equal(f.calls.filter(c => c[0] === 'type').length, 1);
+  f.fail(null);
+  await f.session.get_state();
 });
 
-test('screenshot coordinates are window-relative and reads display images once', async () => {
-  const f = fixture();
-  const app = await bind(f);
-  const { state, screenshot } = await app.getAXStateAndScreenshot();
-  assert.match(state, /Document/);
-  assert.equal(screenshot.toString(), 'image fixture');
-  assert.equal(f.images.length, 1);
-  await assert.rejects(access(f.frames[0]), { code: 'ENOENT' });
-  await assert.rejects(app.click([800, 0]), RangeError);
-  await assert.rejects(app.click([1, 1], { screenshotId: 'stale' }), { category: 'stale_observation' });
-  assert.equal(await app.click([12, 20]), undefined);
-  assert.deepEqual(f.calls.at(-1), ['click', '--id', id, '--window', '321', '--process', '20', '--x', '-38',
-    '--y', '30', '--button', 'left', '--count', '1', '--bounds', '-50', '10', '800', '600']);
-  await assert.rejects(app.click([12, 20]), { category: 'stale_observation' });
-  assert.equal(f.images.length, 1);
-  await app.getScreenshot();
-  await app.getAXState();
-  await assert.rejects(app.drag([0, 0], [10, 10]), { category: 'stale_observation' });
+test('input failure is not retried; a fresh observation is required', async () => {
+  const f = await fixture();
+  const state = await f.session.get_state();
+  f.fail('click');
+  await assert.rejects(f.session.click({ state, x: 1, y: 1 }), /outcome is unknown/);
+  await assert.rejects(f.session.press_key({ state, key: 'Return' }), /Reobserve/);
+  assert.equal(f.calls.filter(c => c[0] === 'click').length, 1);
 });
 
-test('unsupported actions cause no input and scrolling uses the correct direction', async () => {
-  const f = fixture();
-  const app = await bind(f);
-  const edit = index(f.text.at(-1), 'Document');
-  await assert.rejects(app.paste('hi'), { category: 'unsupported_capability' });
-  await assert.rejects(app.selectText(edit, 'hi'), { category: 'unsupported_capability' });
-  await assert.rejects(app.scroll([0, 0], 'down', { pixels: 40 }), { category: 'unsupported_capability' });
-  await assert.rejects(app.click(edit, { mouseButton: 'middle' }), { category: 'unsupported_capability' });
-  await app.scroll(edit, 'left', 2);
-  assert.deepEqual(f.calls.at(-1).slice(-4), ['--selector=edit-1', '--notches', '-2', '--horizontal']);
+test('literal text refuses control characters; keys translate without shell strings', async () => {
+  const f = await fixture();
+  let state = await f.session.get_state();
+  await assert.rejects(f.session.type_text({ state, text: 'hello\n' }), /literal text/);
+  state = await f.session.press_key({ state, key: 'Control_L+a' });
+  assert.deepEqual(f.calls.find(c => c[0] === 'hotkey'), ['hotkey', '--keys=Control_L,a']);
+  await f.session.type_text({ state, text: '-中文 $() ` literal' });
+  assert.deepEqual(f.calls.find(c => c[0] === 'type'), ['type', '--text=-中文 $() ` literal']);
 });
 
-test('an unmappable window capture stays visible and cannot drive a coordinate action', async () => {
-  const f = fixture();
-  f.settings.viewOnly = true;
-  const app = await bind(f);
-  const { state } = await app.getAXStateAndScreenshot();
-  assert.equal(f.images.length, 1);
-  assert.match(f.text.at(-1), /view only/);
-  await assert.rejects(app.click([5, 6]), { category: 'unsupported_capability' });
-  await app.setValue(index(state, 'Document'), 'available through UIA');
-  assert.equal(f.calls.at(-1)[0], 'set-value');
-});
-
-test('a failed input invalidates the observation without injecting a second action', async () => {
-  const f = fixture();
-  const app = await bind(f);
-  await app.getScreenshot();
-  f.settings.failure = 'click';
-  await assert.rejects(app.click([1, 2]), /injected failure/);
-  await assert.rejects(app.click([1, 2]), { category: 'stale_observation' });
-  assert.equal(f.calls.filter(call => call[0] === 'click').length, 1);
-});
-
-test('selection is explicit with multiple instances; switching expires window bindings', async () => {
-  const f = fixture();
-  f.settings.environments = [];
-  assert.deepEqual(await f.cua.getState(), { apps: [], browsers: [] });
-  f.settings.environments = [{ Id: id }, { Id: otherId }];
-  await assert.rejects(f.cua.getState(), { category: 'sandbox_selection_required' });
-  await f.cua.sandbox.select(id);
-  const app = await bind(f);
-  await f.cua.sandbox.select(otherId);
-  await assert.rejects(app.pressKey('Return'), { category: 'stale_window' });
-  await bind(f);
-  assert.equal(f.calls.at(-1)[2], otherId);
-});
-
-test('native commands work without WinApp, preserve arguments and share read-only by default', async () => {
-  const f = fixture();
-  await f.cua.sandbox.exec({ command: 'tool.exe "space and 中文" & literal', cwd: 'C:\\Work Space' });
-  assert.deepEqual(f.calls.map(c => c[0]), ['sandbox-list', 'sandbox-exec']);
-  assert.ok(f.calls[1].includes('--command=tool.exe "space and 中文" & literal'));
-  assert.ok(f.calls[1].includes('--cwd=C:\\Work Space'));
-  for (const allowWrite of [undefined, true]) {
-    await f.cua.sandbox.share({ hostPath: 'work/input', sandboxPath: 'C:\\Input', allowWrite });
-    assert.equal(f.calls.at(-1).includes('--allow-write'), allowWrite === true);
-  }
-});
-
-test('batches prevalidate all requests and stop at the first failure', async () => {
-  const f = fixture();
-  await assert.rejects(f.cua.sandbox.execMany(['first.exe', { command: 'x', timeout: Infinity }]), /timeout/);
-  assert.equal(f.calls.filter(c => c[0] === 'sandbox-exec').length, 0);
-  f.settings.failure = 'sandbox-exec';
-  await assert.rejects(f.cua.sandbox.execMany(['first.exe', 'second.exe']), error => {
-    assert.equal(error.failedIndex, 0);
-    assert.deepEqual(error.completed, []);
-    return true;
-  });
-  assert.equal(f.calls.filter(c => c[0] === 'sandbox-exec').length, 1);
-});
-
-test('only one operation may use the Sandbox session at a time', async () => {
-  const f = fixture();
-  const app = await bind(f);
+test('concurrent operations reject and disconnect invalidates observations', async () => {
+  const f = await fixture();
+  const state = await f.session.get_state();
   let release;
-  f.settings.gate = new Promise(resolve => { release = resolve; });
-  const pending = app.getAXState();
-  await assert.rejects(app.pressKey('Return'), { category: 'operation_in_progress' });
+  f.block(new Promise(resolve => { release = resolve; }));
+  const pending = f.session.status();
+  await assert.rejects(f.session.get_state(), /in progress/);
   release();
   await pending;
+  f.block(null);
+  await f.session.disconnect();
+  await assert.rejects(f.session.click({ state, x: 1, y: 1 }), /Reobserve/);
+  await assert.rejects(f.session.get_state(), /Select and connect/);
+});
+
+test('selection requires a returned ID and forbids implicit replacement', async () => {
+  const f = await fixture();
+  await assert.rejects(f.session.connect(id), /Disconnect/);
+  await assert.rejects(f.session.stop(id), /Disconnect/);
+  await f.session.disconnect();
+  await assert.rejects(f.session.connect('made-up'), /exactly one/);
+});
+
+test('command-only headless lifecycle needs neither image callback nor RDP', async () => {
+  const calls = [];
+  const session = createSandbox({
+    run: async argv => {
+      calls.push(argv);
+      if (argv[0] === 'sandbox-start') return { ok: true, sandbox_id: id };
+      if (argv[0] === 'sandbox-stop') return { ok: true, sandbox_id: argv[1] };
+      if (argv[0] === 'sandbox-list') return { environments: [{ Id: id }] };
+      if (argv[0] === 'sandbox-exec') return { ok: true, exit_code: 0, elapsed_ms: 5, stdout: null, stderr: null };
+      if (argv[0] === 'sandbox-ip') return { ok: true, result: { IpAddress: '172.20.0.2' } };
+      if (argv[0] === 'sandbox-share') return { ok: true, mode: 'read-only' };
+      return { ok: true };
+    },
+  });
+  const started = await session.start({ config: 'work/test.wsb', timeout: 60 });
+  assert.equal(started.sandbox_id, id);
+  assert.deepEqual(calls[0], ['sandbox-start', '--timeout', '60', '--config=work/test.wsb']);
+
+  const result = await session.exec({ command: 'cmd.exe /c exit 0', cwd: 'C:\\', run_as: 'System', timeout: 15 });
+  assert.equal(result.exit_code, 0);
+  assert.deepEqual(calls[1], ['sandbox-exec', '--id', id, '--command=cmd.exe /c exit 0', '--run-as', 'System', '--timeout', '15', '--cwd=C:\\']);
+
+  await session.share({ host_path: 'work/in', sandbox_path: 'C:\\In' });
+  assert.deepEqual(calls[2], ['sandbox-share', '--id', id, '--host-path=work/in', '--sandbox-path=C:\\In']);
+
+  const ip = await session.ip();
+  assert.equal(ip.result.IpAddress, '172.20.0.2');
+
+  await session.stop();
+  assert.deepEqual(calls[4], ['sandbox-stop', id]);
+  await assert.rejects(session.ip(), /Select a Sandbox/);
+});
+
+test('exec_many validates all requests up front and stops on first failure', async () => {
+  const calls = [];
+  const session = createSandbox({
+    run: async argv => {
+      calls.push(argv);
+      if (argv[0] === 'sandbox-list') return { environments: [{ Id: id }] };
+      if (argv[0] === 'sandbox-exec' && argv.includes('--command=fail')) {
+        const error = new Error('guest command exited with code 2');
+        error.category = 'guest_command_failed';
+        error.result = { exit_code: 2 };
+        throw error;
+      }
+      return { ok: true, exit_code: 0, elapsed_ms: 1, stdout: null, stderr: null };
+    },
+  });
+  await session.select();
+  await assert.rejects(session.exec_many(['ok', { command: 'bad', cwd: 'relative' }]), /cwd/);
+  assert.equal(calls.filter(c => c[0] === 'sandbox-exec').length, 0);
+
+  await assert.rejects(
+    session.exec_many(['first', 'fail', 'never-runs']),
+    err => err.failed_index === 1 && err.completed.length === 1 && err.category === 'guest_command_failed',
+  );
+  assert.equal(calls.filter(c => c[0] === 'sandbox-exec').length, 2);
 });

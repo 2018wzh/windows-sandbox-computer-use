@@ -1,6 +1,6 @@
 ## Computer Use Confirmations Policy
 
-Apply these confirmation rules to guest app operations, including actions taken through accessibility controls and through a browser window inside the Sandbox. Apply the mandatory boundaries in [safety.md](safety.md) first.
+Apply these confirmation rules to guest UI operations, including actions taken inside a browser window inside the Sandbox. Apply the mandatory boundaries in [safety.md](safety.md) first.
 
 ### Scope
 
